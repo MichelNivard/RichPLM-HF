@@ -118,7 +118,7 @@ def submit(repo, phase, rev, digest, minutes, *, pack_rev=None, resume_rev=None)
         env=env,
         secrets={"HF_TOKEN": get_token()},
         timeout=str(minutes) + "m",
-        scheduling_timeout="30m",
+        scheduling_timeout="6h" if gpu else "30m",
         attempts=1,
         name="richplm-1m-" + phase,
         namespace=ns,

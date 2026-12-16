@@ -37,6 +37,16 @@ def ledger(api, repo):
             raise ValueError("Unrecognized hardware for this output repository")
         finished = j.status.stage in FINISHED
         duration = getattr(j.durations, "running_secs", None)
+        # The Hub explicitly identifies a capacity timeout. No worker ran.
+        # Keep the full reservation for all other failures with missing timing.
+        if (
+            j.status.stage == "ERROR"
+            and not j.started_at
+            and not duration
+            and "could not be scheduled" in (j.status.message or "").lower()
+        ):
+            print(j.url, "expired in queue, no compute", flush=True)
+            continue
         minutes = (
             math.ceil(duration / 60)
             if finished and duration is not None

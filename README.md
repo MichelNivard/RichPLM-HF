@@ -56,7 +56,7 @@ python launch.py gpu --repo "$OUT" --max-usd 24 --execute
 python launch.py status --repo "$OUT"
 ```
 
-The default estimate allows up to $24 for this experiment across CPU and GPU compute. The launcher checks rates, reserves startup time, counts earlier jobs with the same output repository, disables automatic retries and caps the GPU job at 478 minutes. The accounting depends on the job history visible to your account. Use a dedicated repository and submit from one client at a time. The estimate excludes any storage charges. Check [Hugging Face pricing](https://huggingface.co/docs/hub/en/jobs-pricing) before use.
+The default estimate allows up to $24 for this experiment across CPU and GPU compute. The launcher checks rates, reserves startup time, counts earlier jobs with the same output repository, disables automatic retries and caps the GPU job at 478 minutes. The GPU queue window is six hours. The paid runtime limit is separate. A confirmed capacity timeout before a worker starts uses no compute. The accounting depends on the job history visible to your account. Use a dedicated repository and submit from one client at a time. The estimate excludes any storage charges. Check [Hugging Face pricing](https://huggingface.co/docs/hub/en/jobs-pricing) before use.
 
 Calibration tests 8,192, 16,384 and 32,768 padded tokens, starting with two 512-residue stress batches. It selects the smallest safe joint batch within 5% of peak throughput, then confirms both arms independently. A safe result requires at least 60 seconds of steady measurements and at most 90% reserved GPU memory. Calibration weights are discarded. The job estimates both full passes at 90% of measured throughput and keeps an additional 12-minute reserve. If the pair does not fit, training stops before the first update. The cohort and objectives stay fixed.
 
@@ -71,6 +71,18 @@ python launch.py gpu --repo "$OUT" --resume --max-usd 24 --execute
 ```
 
 The launcher verifies the original pack revision, core code hashes, PyTorch version and GPU model. It refuses to rerun a completed comparison. A failure before a saved plan requires a fresh calibration. Check the failed job log and remaining budget before retrying.
+
+## Reuse a screened pack on a different machine
+
+For another local run on the **same million proteins**, download only the frozen pack from the private output repository. Use the commit printed as `PREPARED_REVISION` by the CPU job. This skips all source downloads, screening and profile joins. Pick a fresh directory for a fresh pair.
+
+```bash
+export PACK_REV="YOUR_CPU_OUTPUT_COMMIT"
+hf download "$OUT" --revision "$PACK_REV" --include "prepared/*" --local-dir work/replay
+CUDA_VISIBLE_DEVICES=0 python hf_train.py work/replay --minutes 478
+```
+
+The trainer verifies the downloaded files against `prepared/inventory.json`. In that directory, `screen.json` records the software version, thresholds, counts and provenance. `blocked.npy` contains the excluded indices in the original candidate pool. `pack/source_rows.bin` contains the selected indices as little-endian int32 values. Those indices apply only to the exact ordered pool recorded in `pool.json`. Reusing the pack requires no additional MMseqs2 work. New proteins require screening.
 
 ## Run on another cloud machine
 
