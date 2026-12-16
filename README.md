@@ -48,11 +48,13 @@ python launch.py status --repo "$OUT"
 
 Wait for CPU completion. This stage checks free space, downloads about 57.6 GB of verified shards, prepares candidates, removes benchmark hits and joins the profiles once. The prepared pack and its file checksums are committed together. CPU timeout is at most 115 minutes.
 
-### 2. Calibrate and train on one RTX PRO 6000
+### 2. Calibrate and train on one GPU
+
+Check live capacity with `hf jobs hardware`. A fresh run defaults to `rtx-pro-6000`. Supply `--flavor a100-large` for one 80 GB A100 or `--flavor l40sx1` for one 48 GB L40S. The example uses the A100. The launcher prices the chosen device and calibrates it on the same data. It never requests several devices in parallel. Once a calibration plan is saved, resume on the same GPU model.
 
 ```bash
-python launch.py gpu --repo "$OUT" --max-usd 24
-python launch.py gpu --repo "$OUT" --max-usd 24 --execute
+python launch.py gpu --repo "$OUT" --flavor a100-large --max-usd 24
+python launch.py gpu --repo "$OUT" --flavor a100-large --max-usd 24 --execute
 python launch.py status --repo "$OUT"
 ```
 

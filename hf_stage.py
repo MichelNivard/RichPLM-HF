@@ -6,6 +6,7 @@ import tempfile
 import tarfile
 from huggingface_hub import HfApi, get_token
 
+PRICES = {"cpu-xl": 16667, "rtx-pro-6000": 45833, "a100-large": 41667, "l40sx1": 30000}
 SOURCE = Path(__file__).resolve().parent
 BASE = "batches benchmarks budget cohort fetch geometry model objectives pack parallel profiles protocol screen sweep train uniref validation hf_pool hf_holdout hf_prepare".split()
 BOOTSTRAP = """set -eu
@@ -73,7 +74,17 @@ def stage(repo, phase, *, mmseqs=None, catalog=None):
         return rev.oid, digest
 
 
-def submit(repo, phase, rev, digest, minutes, *, pack_rev=None, resume_rev=None):
+def submit(
+    repo,
+    phase,
+    rev,
+    digest,
+    minutes,
+    *,
+    pack_rev=None,
+    resume_rev=None,
+    gpu_flavor="rtx-pro-6000",
+):
     api = HfApi()
     ns = repo.split("/")[0]
     if api.whoami()["name"] != ns or not api.model_info(repo).private:
@@ -81,9 +92,11 @@ def submit(repo, phase, rev, digest, minutes, *, pack_rev=None, resume_rev=None)
     gpu = phase == "gpu"
     if phase not in ("cpu", "gpu") or minutes < 1 or minutes > (478 if gpu else 115):
         raise ValueError("Time limit out of range")
-    flavor = "rtx-pro-6000" if gpu else "cpu-xl"
+    if gpu_flavor not in PRICES or gpu_flavor == "cpu-xl":
+        raise ValueError("Unsupported GPU")
+    flavor = gpu_flavor if gpu else "cpu-xl"
     hw = next(h for h in api.list_jobs_hardware() if h.name == flavor)
-    if hw.unit_label != "minute" or hw.unit_cost_micro_usd > (45833 if gpu else 16667):
+    if hw.unit_label != "minute" or hw.unit_cost_micro_usd > PRICES[flavor]:
         raise ValueError("Review changed hardware pricing")
     if api.get_credits().balance_usd < (minutes + 1) * hw.unit_cost_usd:
         raise ValueError("Insufficient available credits")

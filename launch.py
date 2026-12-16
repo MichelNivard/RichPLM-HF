@@ -7,12 +7,12 @@ from pathlib import Path
 import re
 
 from huggingface_hub import HfApi
-from hf_stage import stage, submit
+from hf_stage import PRICES, stage, submit
 from hf_prepare import HOLDOUT
 from fetch import sha256
 
 # Microdollars per minute. Abort if the live per-minute price exceeds this figure.
-PRICES = {"cpu-xl": 16667, "rtx-pro-6000": 45833}
+GPU_TYPES = ("rtx-pro-6000", "a100-large", "l40sx1")
 LIMITS = {"cpu": 115, "gpu": 478}
 FINISHED = {
     "COMPLETED",
@@ -40,12 +40,17 @@ def ledger(api, repo):
         # The Hub explicitly identifies a capacity timeout. No worker ran.
         # Keep the full reservation for all other failures with missing timing.
         if (
-            j.status.stage == "ERROR"
-            and not j.started_at
+            not j.started_at
             and not duration
-            and "could not be scheduled" in (j.status.message or "").lower()
+            and (
+                j.status.stage == "CANCELED"
+                or (
+                    j.status.stage == "ERROR"
+                    and "could not be scheduled" in (j.status.message or "").lower()
+                )
+            )
         ):
-            print(j.url, "expired in queue, no compute", flush=True)
+            print(j.url, "queue ended without compute", flush=True)
             continue
         minutes = (
             math.ceil(duration / 60)
@@ -69,6 +74,11 @@ def main():
         "--mmseqs", type=Path, help="Path to a standalone Linux x86_64 MMseqs2 binary"
     )
     p.add_argument("--max-usd", type=Decimal, default=Decimal("24"))
+    p.add_argument(
+        "--flavor",
+        choices=GPU_TYPES,
+        help="Single GPU model. Default RTX PRO 6000 for fresh runs",
+    )
     p.add_argument("--minutes", type=int, help="Optional lower timeout for this job")
     p.add_argument(
         "--resume", action="store_true", help="Restore the last saved production state"
@@ -91,7 +101,15 @@ def main():
         p.error("This output repository has an active job")
     budget = int(a.max_usd * 1_000_000)
     gpu = a.action == "gpu"
-    price = PRICES["rtx-pro-6000" if gpu else "cpu-xl"]
+    if a.flavor and not gpu:
+        p.error("--flavor is only for GPU runs")
+    hardware = a.flavor or "rtx-pro-6000"
+    if gpu and a.resume:
+        prior = {j.flavor for j in jobs if j.flavor in GPU_TYPES and j.started_at}
+        if len(prior) != 1 or (a.flavor and a.flavor not in prior):
+            p.error("Resume on the original GPU model")
+        hardware = prior.pop()
+    price = PRICES[hardware if gpu else "cpu-xl"]
     minutes = min((budget - spent) // price - 2, LIMITS[a.action])
     if a.minutes is not None:
         minutes = min(minutes, a.minutes)
@@ -99,6 +117,13 @@ def main():
         p.error("No time remains within the requested limit")
     pack = resume = None
     if gpu:
+        listed = next(h for h in api.list_jobs_hardware() if h.name == hardware)
+        print(
+            hardware,
+            listed.availability,
+            "USD per hour",
+            round(listed.unit_cost_usd * 60, 2),
+        )
         if not any(
             j.status.stage == "COMPLETED" and j.flavor == "cpu-xl" for j in jobs
         ):
@@ -143,7 +168,16 @@ def main():
     if not gpu:
         api.create_repo(a.repo, private=True, repo_type="model", exist_ok=False)
     rev, digest = stage(a.repo, a.action, mmseqs=a.mmseqs, catalog=a.catalog)
-    submit(a.repo, a.action, rev, digest, minutes, pack_rev=pack, resume_rev=resume)
+    submit(
+        a.repo,
+        a.action,
+        rev,
+        digest,
+        minutes,
+        pack_rev=pack,
+        resume_rev=resume,
+        gpu_flavor=hardware,
+    )
 
 
 if __name__ == "__main__":
