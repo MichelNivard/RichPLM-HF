@@ -1,0 +1,28 @@
+# Private environment and credentials
+.env
+.env.*
+*.pem
+*.key
+.cache/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+# Local trial data and run state
+work/
+runs/
+catalog/
+cache/
+prepared/
+pack/
+*.pt
+*.safetensors
+*.parquet
+*.bin
+*.fasta
+*.tar.gz
+*.sqlite
+*.log
+.hf-run*
