@@ -20,11 +20,14 @@ from objectives import step_loss
 from protocol import (
     DEFAULT_PADDED_TOKENS,
     GEOMETRY,
+    H200_PADDED_TOKENS,
     LENGTH_GROUP,
     OPTIONAL,
     PRIMARY,
     PROFILE_VERSION,
     TOKEN_HEADS,
+    compile_mode,
+    is_h200,
 )
 from validation import PERCENT, ValidationCurve
 
@@ -68,6 +71,15 @@ def peak_memory(device, world):
     return dict(zip(("peak_allocated_gib", "peak_reserved_gib", "peak_fraction"), stats.tolist()))
 
 
+def default_budget(gpu, world, calibration):
+    """The CLI accepts a global budget. Sweep rows already include the GPU count."""
+    if is_h200(gpu):
+        return H200_PADDED_TOKENS if calibration else H200_PADDED_TOKENS * world
+    if calibration:
+        return 32_768 if "H100" in gpu.upper() else 8192
+    return DEFAULT_PADDED_TOKENS
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
@@ -80,7 +92,7 @@ def main():
         required=True,
         help="common total non-padding residue presentations",
     )
-    parser.add_argument("--padded-tokens", type=int, default=DEFAULT_PADDED_TOKENS)
+    parser.add_argument("--padded-tokens", type=int, help="global padded tokens per step (production follows calibration)")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument(
         "--distance-mode",
@@ -115,7 +127,7 @@ def main():
     args = parser.parse_args()
     if args.sweep and (
         not args.calibration
-        or args.padded_tokens < 512
+        or (args.padded_tokens is not None and args.padded_tokens < 512)
         or args.arm not in PRIMARY
         or args.distance_mode == "sampled"
     ):
@@ -124,7 +136,9 @@ def main():
         args.geometry = args.pack / "geometry"
     if args.arm in GEOMETRY and not args.geometry:
         parser.error("distance objectives require a completed geometry pack")
-    if min(args.tokens, args.padded_tokens, args.pairs, args.save_every, args.log_every) < 1:
+    if min(args.tokens, args.pairs, args.save_every, args.log_every) < 1 or (
+        args.padded_tokens is not None and args.padded_tokens < 1
+    ):
         parser.error("budgets and intervals must be positive")
     started = time.monotonic()
     device = torch.device(args.device)
@@ -138,6 +152,7 @@ def main():
         dist.init_process_group("nccl" if use_cuda else "gloo")
         if args.distance_mode == "sampled":
             parser.error("multi-GPU training requires full distances")
+    gpu = torch.cuda.get_device_name(device) if use_cuda else "CPU"
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
     preset = Preset(32, 2, 4, 128, 8) if args.tiny else Preset()
@@ -157,22 +172,31 @@ def main():
         if args.compile is not None and args.compile != compiled:
             parser.error("production requires the execution mode chosen by calibration")
         args.compile = compiled
+        if args.padded_tokens is None:
+            args.padded_tokens = expected["batch"]
+        blocks = compile_mode(gpu, compiled) == "blocks"
+        if expected.get("compile_mode") != ("blocks" if blocks else None):
+            parser.error("production requires the same compiler path as calibration")
         if (
             args.tokens != manifest["splits"]["train"]["tokens"]
             or args.padded_tokens != expected["batch"]
             or args.distance_mode == "sampled"
             or world != expected.get("gpus", 1)
             or args.tiny
-            or (
-                expected["loss_version"] != data.loss_version
-                and not (args.run / "latest.pt").exists()
-            )
+            or expected["loss_version"] != data.loss_version
         ):
             parser.error(
                 "production requires its calibrated batch, full-size model, full geometry and one complete pass"
             )
-        if use_cuda and torch.cuda.get_device_name(device) != expected["gpu"]:
+        if use_cuda and gpu != expected["gpu"]:
             parser.error("production GPU model differs from calibration")
+    if args.padded_tokens is None:
+        args.padded_tokens = default_budget(gpu, world, args.calibration)
+    if args.compile is None:
+        args.compile = is_h200(gpu)
+    mode = compile_mode(gpu, args.compile)
+    if rank == 0:
+        print(f"GPU={gpu} global_padded_tokens={args.padded_tokens} mode={mode}", flush=True)
     if args.arm in GEOMETRY and not (data.ptr >= 0).any():
         raise ValueError("no coordinate coverage; inspect the join before training")
     signature = dict(
@@ -190,7 +214,9 @@ def main():
     # Omit the key for eager runs to preserve old checkpoints and validation curves.
     if args.compile:
         signature["compile"] = True
-        model.compile_encoder()
+        if mode == "blocks":
+            signature["compile_mode"] = mode
+        model.compile_encoder(mode=mode)
     distributed = None
     if world > 1:
         signature["world_size"] = world
@@ -380,7 +406,7 @@ def main():
                         arm=args.arm,
                         device=device.type,
                         gpus=world,
-                        gpu=torch.cuda.get_device_name(device) if use_cuda else "CPU",
+                        gpu=gpu,
                         tiny=args.tiny,
                         compile=bool(args.compile),
                         tokens=tokens - initial_tokens,
@@ -394,6 +420,8 @@ def main():
                     )
                     if args.sweep:
                         report.update(stats, stress_tokens=stress_tokens, steps=step)
+                    if mode == "blocks":
+                        report["compile_mode"] = mode
                     temp = args.run / "calibration.part"
                     temp.write_text(json.dumps(report, indent=2))
                     temp.replace(args.run / "calibration.json")

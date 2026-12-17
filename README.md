@@ -2,7 +2,9 @@
 
 Train two **114M-parameter protein language models** on the same one million UniRef30 representatives. The control learns masked amino-acid prediction. The joint model learns that task alongside sequence profiles, structure profiles, local structural tokens and distances. The encoder receives only corrupted amino acids and a padding mask. Inference needs only the amino-acid sequence.
 
-This repository runs independently on Hugging Face Jobs or a single Linux GPU machine. The profile-supervised training protocol is v10. A second path runs the fixed five-million-protein MLM experiment on an H200. Data, credentials and model weights stay outside Git.
+This repository runs independently on Hugging Face Jobs or a single Linux GPU machine. The profile-supervised training protocol is v10. A separate [5M H200 comparison](#h200-precision-comparison-at-5m) measures masked language modelling (MLM) with compiled BF16 and Transformer Engine FP8. Data, credentials and model weights stay outside Git.
+
+**On H200, start with compiled BF16 and calibrate at 147,456 padded tokens per GPU.** FP8 processed 16.1% more residues per second in the matched MLM runs. Compiled BF16 finished with lower validation loss. Joint training needs its own memory and throughput measurements.
 
 ## What the comparison measures
 
@@ -15,13 +17,17 @@ Both arms start from seed 7 with identical weights, 16 layers, width 768 and 12 
 
 Both profile heads supervise all supported positions, including visible and conserved positions. At depth n ≥ 2 the weight is (n − 1)/(n + 3). Each alphabet uses its own per-residue depth. Unsupported sites get zero weight. The geometry head scores all confident pairs in each crop and uses one symmetric prediction map for both distance terms. Both minimize squared differences of log(1 + distance in Å). Both endpoints require pLDDT ≥ 70. Long-range pairs have separation ≥ 24. The global target caps at 64 Å. The long-range target and both predictions are uncapped.
 
+The linear distance loss is absent from both joint protocols. In the [A100 ablation at 5M proteins](https://huggingface.co/MichelNivard/RichPLM-Pilot-5M-PSSM-no-linear/blob/main/comparison/comparison.json), removing that term reduced masked validation loss from 2.59800 to 2.52720 with both profiles, and from 2.60758 to 2.52567 without profiles. The seven-term model scored 0.00153 nats above the five-term model (paired 95% interval −0.00083 to +0.00398). The incremental benefit of profiles remains uncertain. The A100 runs used 32,768 padded tokens and 33,706 updates, so compare objectives within that experiment.
+
 ## Training defaults
 
-The single-GPU trainer uses BF16 autocast, fused AdamW and eager execution. Within each of the six length buckets it groups full batches into 16-residue bands, retains random partial batches and shuffles batch order. This keeps the planner’s update count fixed for a given token budget. The validation split retains the original packing and corruption masks.
+The single-GPU trainer uses BF16 autocast and fused AdamW. On H200 the trainer dynamically compiles each transformer block with explicit PyTorch scaled dot-product attention for both arms. Validation uses the native model. Other GPUs retain eager execution and a starting budget of 98,304 padded tokens. A local `train.py` run without a calibration plan selects the same hardware defaults. Pass `--no-compile` to disable compilation on a local run. A saved plan fixes the training configuration for a calibrated run.
+
+Within each of the six length buckets the trainer groups full batches into 16-residue bands, retains random partial batches and shuffles batch order. This keeps the planner’s update count fixed for a given token budget. The validation split retains the original packing and corruption masks.
 
 A replay of the five-million-protein pilot at 98,304 tokens reduced padding from 16.10% to 3.65%. It still made 11,222 updates. The earlier 32,768-token experiment made 33,706 updates. Changing batch size changes the optimization schedule in steps, even when residue exposure matches. In a short A100 benchmark of the earlier joint model, eager training processed about 94.7k, 98.1k and 100.2k residues/s at 32k, 65k and 98k tokens. Compiling the encoder reduced throughput in those trials.
 
-The trainer derives the actual sample size from a verified prepared pack. The CPU launcher below still builds the pinned one-million-protein pilot. A full-corpus run requires a complete base snapshot, a correspondingly sized prepared pack and a separate time and storage budget. The raw `train.py` default is also 98,304. Profile-free packs select five terms (v9) and omit the two profile heads. Use a fresh run directory and recalibrate existing input packs. Old checkpoints remain loadable for inference with `model.load_checkpoint_model`. Resume a historical training run with its original source and data.
+The trainer derives the actual sample size from a verified prepared pack. The CPU launcher below still builds the pinned one-million-protein pilot. A full-corpus run requires a complete base snapshot, a correspondingly sized prepared pack and a separate time and storage budget. Profile-free packs select five terms (v9) and omit the two profile heads. Use a fresh run directory and recalibrate existing input packs. Old checkpoints remain loadable for inference with `model.load_checkpoint_model`. Resume a historical training run with its original source and data.
 
 ## Run on Hugging Face Jobs
 
@@ -58,19 +64,19 @@ Wait for CPU completion. This stage checks free space, downloads about 57.6 GB o
 
 ### 2. Calibrate and train on one GPU
 
-Check live capacity with `hf jobs hardware`. A fresh run defaults to `rtx-pro-6000`. Supply `--flavor a100-large` for one 80 GB A100 or `--flavor l40sx1` for one 48 GB L40S. The example uses the A100. The launcher prices the chosen device and calibrates it on the same data. It never requests several devices in parallel. Once a calibration plan is saved, resume on the same GPU model.
+Check live capacity with `hf jobs hardware`. A fresh run defaults to `rtx-pro-6000`. The example selects one H200. Alternatives include `--flavor a100-large` for an 80 GB A100 or `--flavor l40sx1` for a 48 GB L40S. The launcher prices the chosen device and calibrates both arms on that device. Once a calibration plan is saved, resume on the same GPU model.
 
 ```bash
-python launch.py gpu --repo "$OUT" --flavor a100-large --max-usd 24
-python launch.py gpu --repo "$OUT" --flavor a100-large --max-usd 24 --execute
+python launch.py gpu --repo "$OUT" --flavor h200 --max-usd 24
+python launch.py gpu --repo "$OUT" --flavor h200 --max-usd 24 --execute
 python launch.py status --repo "$OUT"
 ```
 
 The default estimate allows up to $24 for this experiment across CPU and GPU compute. The launcher checks rates, reserves startup time, counts earlier jobs with the same output repository, disables automatic retries and caps the GPU job at 478 minutes. The GPU queue window is six hours. The paid runtime limit is separate. A confirmed capacity timeout before a worker starts uses no compute. The accounting depends on the job history visible to your account. Use a dedicated repository and submit from one client at a time. The estimate excludes any storage charges. Check [Hugging Face pricing](https://huggingface.co/docs/hub/en/jobs-pricing) before use.
 
-Calibration tries **98,304 padded tokens per optimizer update** first. It checks the longest sequences, confirms both arms separately, and falls back to 65,536, 32,768, 16,384 or 8,192 only on out-of-memory errors or more than 90% reserved GPU memory. Check `runs/plan.json` for the selected batch. Each trial must record 60 seconds of steady throughput. Calibration weights are discarded. Both arms must fit the remaining time at 90% of measured speed with a 12-minute reserve.
+Calibration starts at **147,456 padded tokens per update on H200** and 98,304 on other devices. It checks the longest sequences, confirms both arms separately and selects one common batch. After an out-of-memory error or a reading above 90% reserved GPU memory, calibration tries the next smaller budget in the sequence 147,456 → 98,304 → 65,536 → 32,768 → 16,384 → 8,192. Check `runs/plan.json` for the selected batch and compilation mode. Each trial must record 60 seconds of steady throughput. Calibration weights are discarded. Both arms must fit the remaining time at 90% of measured speed with a 12-minute reserve.
 
-The GPU job records the PyTorch attention operators and selected backend in `runs/attention.json` for one representative training batch with padding. To inspect another shape, run `python attention_audit.py --padded-tokens 98304 --length 512`. Different masks, shapes or hardware can change dispatch.
+The H200 job uses the NVIDIA PyTorch 25.06 container. The attention audit in `runs/attention.json` reports a native eager reference on one representative padded batch. Kernel selection can change with compilation, masks, shapes or hardware. To inspect another reference shape, run `python attention_audit.py --padded-tokens 147456 --length 512`.
 
 ### 3. Read results or resume
 
@@ -112,6 +118,45 @@ python hf_compare.py work/experiment/runs
 ```
 
 Preparation checks for 110 GB free. If you split CPU and GPU machines, transfer the entire `work/experiment/prepared/` directory and install the Python dependencies on the GPU machine. Use `--calibration-only` on the first invocation of `hf_train.py` to stop at the measured plan. Reuse the same directory to continue. Set your provider's own billing limit on other cloud machines.
+
+## H200 precision comparison at 5M
+
+The [public H200 results and checkpoints](https://huggingface.co/MichelNivard/RichPLM-5M-H200-147k) compare two **MLM-only** runs at 147,456 padded tokens per update. Each saw the same 5,000,000 proteins and 925,208,106 non-padding residues in 7,483 updates. Lower validation negative log likelihood (NLL) is better.
+
+| Implementation | NLL at 1M | NLL at 5M | Residues/s | Training minutes | Peak allocated GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compiled BF16 | 2.637174 | 2.592048 | 396,317 | 38.91 | 70.47 |
+| Transformer Engine FP8 | 2.637216 | 2.599959 | 460,227 | 33.51 | 59.43 |
+
+FP8 minus BF16 was +0.000042 nats per masked residue at 1M (paired 95% interval −0.000302 to +0.000391) and **+0.007911 at 5M** (+0.005935 to +0.010136). FP8's final perplexity was 0.79% higher. The [45 matched measurements](https://huggingface.co/MichelNivard/RichPLM-5M-H200-147k/blob/main/comparison/mlm.csv) use the native model and 36,136 fixed masked sites in 1,302 proteins. The intervals use 2,000 paired bootstrap resamples of validation proteins and condition on training seed 7.
+
+Both arms shared initial weights, input corruption seeds, batches and learning-rate schedules. The second stage retained AdamW state and restarted the learning rate after 1M proteins. The extra 4M had no additional sequence-similarity screen. FP8 used delayed scaling, fused normalization and a BF16 residual stream. The comparison includes differences in residual precision, kernels and dropout draws. Throughput includes compilation, periodic validation and in-loop checkpointing. It excludes setup and final uploads.
+
+### Recompute the published comparison
+
+From the repository root with Python 3.12 and the packages below, download only the public validation curves. This runs locally without a GPU, private data or a training job.
+
+```bash
+python -m pip install huggingface_hub==2.7.0 numpy==2.2.6
+export PAIR="MichelNivard/RichPLM-5M-H200-147k"
+hf download "$PAIR" --include "*/*/validation_curve.json" --local-dir work/precision
+python compare_matched.py --root work/precision
+```
+
+The comparison verifies the common initialization, batch hashes, validation masks, stage boundary and exposures. It writes `comparison/mlm.json` and `comparison/mlm.csv` under the chosen root.
+
+### Replay both training runs
+
+Replay requires Bash, Hugging Face Jobs access, the original private 1M pack and the 4M extension. Choose a fresh personal output repository and a fresh directory for job IDs. The first command after login checks access, pricing and credits. The second submits **two billable H200 jobs**, each with a 58-minute runtime limit. The launcher caps the combined compute estimate at $10 including startup reserves. Results are private by default. Adding `--public` to the launch publishes both checkpoints, recovery states, code and metrics.
+
+```bash
+export REPLAY="YOUR_HF_USERNAME/RichPLM-5M-H200-replay"
+hf auth login
+python launch_matched.py --repo "$REPLAY" --out work/replay-ids
+python launch_matched.py --repo "$REPLAY" --out work/replay-ids --execute
+```
+
+After both jobs complete, repeat the comparison above with `PAIR="$REPLAY"` and a new local directory. Final weights are in `bf16/second/final.pt` and `fp8/second/final.pt`. The [archived source bundle](https://huggingface.co/MichelNivard/RichPLM-5M-H200-147k/resolve/main/source/matched.tar.gz) preserves the exact code used in the published runs.
 
 ## H200 speed trials
 

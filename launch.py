@@ -7,12 +7,12 @@ from pathlib import Path
 import re
 
 from huggingface_hub import HfApi
-from hf_stage import PRICES, stage, submit
+from hf_stage import PRICES, check_price, stage, submit
 from hf_prepare import HOLDOUT
 from fetch import sha256
 
 # Microdollars per minute. Abort if the live per-minute price exceeds this figure.
-GPU_TYPES = ("rtx-pro-6000", "a100-large", "l40sx1")
+GPU_TYPES = ("rtx-pro-6000", "a100-large", "l40sx1", "h200")
 LIMITS = {"cpu": 115, "gpu": 478}
 FINISHED = {
     "COMPLETED",
@@ -118,6 +118,7 @@ def main():
     pack = resume = None
     if gpu:
         listed = next(h for h in api.list_jobs_hardware() if h.name == hardware)
+        check_price(listed, hardware)
         print(
             hardware,
             listed.availability,

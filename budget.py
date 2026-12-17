@@ -1,4 +1,4 @@
-"""Plan matched residue exposure and project each arm's single-H100 hours."""
+"""Plan matched residue exposure and project each arm's training hours."""
 
 import argparse
 import json

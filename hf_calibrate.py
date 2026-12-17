@@ -20,7 +20,14 @@ import sweep
 from batches import Corpus
 from cohort import updates
 from fetch import sha256
-from protocol import DEFAULT_PADDED_TOKENS, PRIMARY, PROFILE_NAMES, PROFILE_VERSION
+from protocol import (
+    DEFAULT_PADDED_TOKENS,
+    H200_PADDED_TOKENS,
+    PRIMARY,
+    PROFILE_NAMES,
+    PROFILE_VERSION,
+    is_h200,
+)
 from train import stress_rows
 
 GRID = (DEFAULT_PADDED_TOKENS, 65_536, 32_768, 16_384, 8_192)
@@ -29,7 +36,11 @@ EFFICIENCY = 0.90
 SLOT_MINUTES = 4
 
 
-def preflight(pack, geo, identity):
+def batch_grid(gpu):
+    return (H200_PADDED_TOKENS, *GRID) if is_h200(gpu) else GRID
+
+
+def preflight(pack, geo, identity, *, gpu_name=""):
     manifest = sweep.read(pack / "manifest.json")
     train = manifest["splits"]["train"]
     if identity["loss_version"] != PROFILE_VERSION or train["rows"] <= 0:
@@ -67,14 +78,15 @@ def preflight(pack, geo, identity):
         data.profile_targets(np.array([0]), 1, "cpu")
     if any(data.profile_info[name]["eligible"] <= 0 for name in PROFILE_NAMES):
         raise ValueError("training split lacks usable profile labels")
-    stress_rows(data, max(GRID))
+    stress_rows(data, max(batch_grid(gpu_name)))
     return manifest, geom, data.length
 
 
-def calibrate(pack, geo, dest, identity, *, deadline=None):
+def calibrate(pack, geo, dest, identity, *, gpu_name="", deadline=None):
     """Pick the first batch that passes a fresh joint scan and both confirmations."""
     trials = []
-    gpu = None
+    gpu = gpu_name or None
+    compiled = is_h200(gpu_name)
 
     def trial(stage, arm, batch):
         nonlocal gpu
@@ -88,8 +100,10 @@ def calibrate(pack, geo, dest, identity, *, deadline=None):
             "batch": batch,
             "per_gpu": batch,
             "gpus": 1,
-            "compile": False,
+            "compile": compiled,
         }
+        if compiled:
+            row["compile_mode"] = "blocks"
         print(f"Calibrating {stage} {arm} at {batch} padded tokens", flush=True)
         row["status"] = sweep.launch(folder, pack, geo, row, SLOT_MINUTES)
         if row["status"] == "completed":
@@ -107,7 +121,7 @@ def calibrate(pack, geo, dest, identity, *, deadline=None):
             gpu = row["gpu"]
         return row
 
-    for batch in GRID:
+    for batch in batch_grid(gpu_name):
         # Only memory pressure allows a smaller batch. A time limit, training
         # failure, or invalid measurement cannot be treated as a memory signal.
         if trial("scan", "joint", batch)["status"] != "ok":
@@ -129,15 +143,27 @@ def calibrate(pack, geo, dest, identity, *, deadline=None):
 
 def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
     batch = confirmed["joint"]["batch"]
+    gpu = confirmed["joint"]["gpu"]
+    compiled = is_h200(gpu)
+    if batch not in batch_grid(gpu) or any(
+        row["batch"] != batch
+        or row["gpu"] != gpu
+        or row["compile"] != compiled
+        or row.get("compile_mode") != ("blocks" if compiled else None)
+        for row in (confirmed[arm] for arm in PRIMARY)
+    ):
+        raise ValueError("inconsistent paired calibration settings")
     settings = {
         "pack": identity["pack"],
         "geo": identity["geo"],
         "loss_version": PROFILE_VERSION,
-        "gpu": confirmed["joint"]["gpu"],
+        "gpu": gpu,
         "gpus": 1,
-        "compile": False,
+        "compile": compiled,
         "batch": batch,
     }
+    if compiled:
+        settings["compile_mode"] = "blocks"
     rates = {arm: confirmed[arm]["residues_s"] for arm in PRIMARY}
     startup = {arm: confirmed[arm]["startup_s"] for arm in PRIMARY}
     tokens = manifest["splits"]["train"]["tokens"]
@@ -155,7 +181,7 @@ def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
         projected_wall_hours_by_arm=hours,
         projected_hours_by_arm=hours,
         batch_sweep={
-            "grid": GRID,
+            "grid": batch_grid(gpu),
             "policy": "first-safe-pair",
             "memory_limit": sweep.MEMORY_LIMIT,
         },
@@ -171,17 +197,14 @@ def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
         sweep.write(new_geo, geom)
         plan = {
             "rates": rates,
-            "batch": batch,
+            **settings,
             "tokens": tokens,
             "rows": len(lengths),
             "optimizer_updates": steps,
             "seconds": seconds,
             "startup_seconds": startup,
             "efficiency": EFFICIENCY,
-            "gpu": settings["gpu"],
-            "gpus": 1,
-            "compile": False,
-            "loss_version": PROFILE_VERSION,
+            # Bind the plan to the promoted manifests, not the calibration copies.
             "pack": geom["pack_sha256"],
             "geo": sha256(new_geo),
         }
@@ -227,12 +250,13 @@ def main():
         if (runs / "plan.json").exists() or (runs / "train").exists():
             raise FileExistsError("use a fresh runs directory")
         identity = sweep.identify(pack, geo)
-        manifest, geom, lengths = preflight(pack, geo, identity)
+        gpu_name = torch.cuda.get_device_name(0)
+        manifest, geom, lengths = preflight(pack, geo, identity, gpu_name=gpu_name)
         dest = runs / "calibrate"
         dest.mkdir()
         for name, source in (("pack", pack), ("geometry", geo)):
             (dest / f"{name}.json").write_bytes((source / "manifest.json").read_bytes())
-        confirmed = calibrate(pack, geo, dest, identity, deadline=args.deadline)
+        confirmed = calibrate(pack, geo, dest, identity, gpu_name=gpu_name, deadline=args.deadline)
         plan = promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed)
         print(json.dumps(plan, indent=2), flush=True)
     finally:

@@ -6,7 +6,7 @@ import tempfile
 import tarfile
 from huggingface_hub import HfApi, get_token
 
-PRICES = {"cpu-xl": 16667, "rtx-pro-6000": 45833, "a100-large": 41667, "l40sx1": 30000}
+PRICES = {"cpu-xl": 16667, "rtx-pro-6000": 45833, "a100-large": 41667, "l40sx1": 30000, "h200": 83333}
 SOURCE = Path(__file__).resolve().parent
 BASE = "batches benchmarks budget cohort fetch geometry model objectives pack parallel profiles protocol screen sweep train uniref validation hf_pool hf_holdout hf_prepare".split()
 BOOTSTRAP = """set -eu
@@ -74,6 +74,11 @@ def stage(repo, phase, *, mmseqs=None, catalog=None):
         return rev.oid, digest
 
 
+def check_price(hw, flavor):
+    if hw.unit_label != "minute" or not 0 < hw.unit_cost_micro_usd <= PRICES[flavor]:
+        raise ValueError("Review changed hardware pricing")
+
+
 def submit(
     repo,
     phase,
@@ -96,9 +101,8 @@ def submit(
         raise ValueError("Unsupported GPU")
     flavor = gpu_flavor if gpu else "cpu-xl"
     hw = next(h for h in api.list_jobs_hardware() if h.name == flavor)
-    if hw.unit_label != "minute" or hw.unit_cost_micro_usd > PRICES[flavor]:
-        raise ValueError("Review changed hardware pricing")
-    if api.get_credits().balance_usd < (minutes + 1) * hw.unit_cost_usd:
+    check_price(hw, flavor)
+    if api.get_credits().balance_usd < (minutes + 2) * hw.unit_cost_usd:
         raise ValueError("Insufficient available credits")
     env = dict(
         OUTPUT_REPO=repo,
@@ -124,9 +128,14 @@ def submit(
         if gpu
         else "python:3.12-bookworm"
     )
+    bootstrap = BOOTSTRAP
+    if flavor == "h200":
+        image = "nvcr.io/nvidia/pytorch:25.06-py3"
+        bootstrap = "unset PIP_CONSTRAINT\n" + bootstrap
+        env["TORCHINDUCTOR_COMPILE_THREADS"] = "4"
     job = api.run_job(
         image=image,
-        command=["bash", "-ec", BOOTSTRAP],
+        command=["bash", "-ec", bootstrap],
         flavor=flavor,
         env=env,
         secrets={"HF_TOKEN": get_token()},

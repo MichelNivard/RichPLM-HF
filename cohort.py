@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from budget import steady_rate
 from fetch import sha256
-from protocol import BUCKETS, CS219_STATES, pack_loss_version, residue_histogram
+from protocol import BUCKETS, CS219_STATES, compile_mode, pack_loss_version, residue_histogram
 from sweep import NEAR_PEAK, confirmed, write_table
 import profiles
 
@@ -50,6 +50,10 @@ def measured_budget(calibration, source, hours, efficiency, active_hours, loss_v
                 raise ValueError("calibration overhead exceeds the requested segment length")
         settings = {k: record[k] for k in ("pack", "geo", "batch", "loss_version", "gpu")}
         settings["compile"] = record.get("compile", False)
+        if compile_mode(record["gpu"], settings["compile"]) == "blocks":
+            settings["compile_mode"] = "blocks"
+        if record.get("compile_mode") != settings.get("compile_mode"):
+            raise ValueError("calibration compiler path does not match the GPU")
         settings["gpus"] = int(record.get("gpus", 1))
         if settings["gpus"] not in (1, 2, 4):
             raise ValueError("unrecognized calibration layout")
@@ -366,7 +370,7 @@ def main():
                     **measured,
                 )
             )
-        varying = {"gpus", "compile"}
+        varying = {"gpus", "compile", "compile_mode"}
         if trials is not None:
             varying.add("batch")
         settings = [

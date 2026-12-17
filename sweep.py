@@ -13,9 +13,12 @@ import time
 
 from budget import steady_rate
 from fetch import sha256
-from protocol import CURRENT_VERSIONS, DEFAULT_PADDED_TOKENS, PRIMARY, pack_loss_version
+from protocol import (
+    CURRENT_VERSIONS, DEFAULT_PADDED_TOKENS, H200_PADDED_TOKENS, PRIMARY,
+    compile_mode, is_h200, pack_loss_version,
+)
 
-GRID = (4096, 8192, 16384, 32768, 65536, DEFAULT_PADDED_TOKENS, 131072)
+GRID = (4096, 8192, 16384, 32768, 65536, DEFAULT_PADDED_TOKENS, H200_PADDED_TOKENS)
 MEMORY_LIMIT = 0.90
 NEAR_PEAK = 0.95
 SLOTS = (1, 2, 4)
@@ -66,8 +69,14 @@ def choose(rows):
     if not valid:
         return None
     threshold = NEAR_PEAK * max(r["per_gpu_s"] for r in valid)
+    near = [r for r in valid if r["per_gpu_s"] >= threshold]
+    # Only prefer the measured H200 recipe when the joint scan also supports it.
+    for row in near:
+        if (row["compile"] and row.get("per_gpu") == H200_PADDED_TOKENS
+                and is_h200(row.get("gpu", ""))):
+            return row
     return min(
-        (r for r in valid if r["per_gpu_s"] >= threshold),
+        near,
         key=lambda r: (r["batch"], -r["per_gpu_s"], r["compile"]),
     )
 
@@ -112,8 +121,8 @@ def launch(folder, pack, geo, row, minutes):
         "--minutes",
         str(minutes - 2),
     ]
-    if row["compile"]:
-        cmd.append("--compile")
+    # Do not let an automatic hardware default turn an eager control into a compiled one.
+    cmd.append("--compile" if row["compile"] else "--no-compile")
     log = folder / "train.log"
     with log.open("w") as stream:
         proc = subprocess.Popen(
@@ -158,6 +167,9 @@ def metrics(folder, plan, row):
         **plan, device="cuda", tiny=False, distance_mode="full", stress_tokens=2 * row["batch"]
     )
     expected.update({k: row[k] for k in ("arm", "batch", "gpus", "compile")})
+    blocks = compile_mode(record["gpu"], row["compile"]) == "blocks"
+    if record.get("compile_mode") != ("blocks" if blocks else None):
+        raise ValueError(f"unmatched compiler path at {folder}")
     if any(record[k] != v for k, v in expected.items()):
         raise ValueError(f"unmatched sweep settings at {folder}")
     rate = steady_rate(folder / "steps.jsonl", min_seconds=60)
@@ -172,6 +184,7 @@ def metrics(folder, plan, row):
         raise ValueError(f"invalid sweep measurements at {folder}")
     startup = max(0, elapsed - (record["tokens"] - record["stress_tokens"]) / rate)
     return dict(
+        **({"compile_mode": "blocks"} if blocks else {}),
         status="ok" if fraction <= MEMORY_LIMIT else "low_headroom",
         gpu=record["gpu"],
         residues_s=rate,
@@ -208,7 +221,8 @@ def stage(root, pack, geo, gpus, scan_only=False):
         label = "final" if confirm else f"{mode}-{local}"
         folder = dest / label / arm
         folder.mkdir(parents=True)
-        minutes = (44 if gpus == 1 else 29) if confirm else 15
+        # 14 scan candidates × 14 min fits inside the 210-minute job.
+        minutes = (44 if gpus == 1 else 29) if confirm else (14 if scan_only else 15)
         row = dict(
             stage=name,
             trial=label,

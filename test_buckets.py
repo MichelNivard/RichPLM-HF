@@ -24,7 +24,7 @@ class TestBatches(unittest.TestCase):
 
     def test_coverage_and_padding(self):
         lengths = self.data.length
-        for budget in (32_768, 98_304):
+        for budget in (32_768, 98_304, 147_456):
             grouped = list(self.data.batches(7, 0, budget))
             original = list(self.data.batches(7, 0, budget, group_lengths=False))
             self.assertEqual(len(grouped), updates(lengths, budget))

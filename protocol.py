@@ -15,10 +15,22 @@ CS219_STATES = 219
 BUCKETS = (64, 128, 192, 256, 384, 512)
 LENGTH_GROUP = 16
 DEFAULT_PADDED_TOKENS = 98_304
+H200_PADDED_TOKENS = 147_456
 PRIMARY = ("mlm", "joint")
 OPTIONAL = ("distance", "tokens")
 GEOMETRY = ("joint", "distance")
 TOKEN_HEADS = ("joint", "tokens", "3di")
+
+
+def is_h200(gpu: str) -> bool:
+    return "H200" in gpu.upper()
+
+
+def compile_mode(gpu: str, compiled: bool) -> str:
+    """Hopper trials compile repeated blocks with dynamic batch shapes."""
+    if not compiled:
+        return "eager"
+    return "blocks" if is_h200(gpu) or "H100" in gpu.upper() else "encoder"
 
 
 def pack_loss_version(manifest):

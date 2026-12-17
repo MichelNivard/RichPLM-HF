@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from fetch import sha256
-from protocol import PROFILE_VERSION
+from protocol import PROFILE_VERSION, is_h200
 
 HERE = Path(__file__).resolve().parent
 ARMS = ("mlm", "joint")
@@ -94,6 +94,20 @@ def checkpoint(repo, folder):
         )
 
 
+def check_signature(sig, arm, plan):
+    if (
+        sig["arm"] != arm
+        or sig["loss_version"] != PROFILE_VERSION
+        or sig["seed"] != 7
+        or sig.get("compile", False) != plan["compile"]
+        or sig.get("compile_mode") != plan.get("compile_mode")
+        or any(sig[k] != plan[k] for k in ("pack", "geo", "batch", "tokens", "loss_version"))
+    ):
+        raise ValueError("Checkpoint does not match production plan")
+    if arm == "joint" and sig["distance_mode"] != "full":
+        raise ValueError("Sampled distance mode is ineligible for this comparison")
+
+
 def confirm_final(folder, plan):
     import torch
 
@@ -101,7 +115,6 @@ def confirm_final(folder, plan):
         folder / "final.pt", map_location="cpu", weights_only=True, mmap=True
     )
     step, tokens, epoch, cursor, n = ck["position"]
-    sig = ck["signature"]
     if (step, tokens, epoch, cursor, n) != (
         plan["optimizer_updates"],
         plan["tokens"],
@@ -110,15 +123,7 @@ def confirm_final(folder, plan):
         plan["rows"],
     ):
         raise ValueError("Checkpoint stops short of one exact pass")
-    if (
-        sig["arm"] != folder.name
-        or sig["loss_version"] != PROFILE_VERSION
-        or sig["seed"] != 7
-        or any(sig[k] != plan[k] for k in ("pack", "geo", "batch", "tokens"))
-    ):
-        raise ValueError("Inconsistent final checkpoint signature")
-    if folder.name == "joint" and sig["distance_mode"] != "full":
-        raise ValueError("Sampled distance mode is ineligible for this comparison")
+    check_signature(ck["signature"], folder.name, plan)
     curve = read(folder / "validation_curve.json")
     if len(curve["points"]) != 23 or curve["points"][-1]["tokens"] != tokens:
         raise ValueError("Incomplete validation history")
@@ -148,8 +153,7 @@ def remaining(runs, plan):
             ck = torch.load(
                 folder / "latest.pt", map_location="cpu", mmap=True, weights_only=True
             )
-            if ck["signature"]["pack"] != plan["pack"] or ck["signature"]["arm"] != arm:
-                raise ValueError("Resume checkpoint does not match pack or arm")
+            check_signature(ck["signature"], arm, plan)
             done = ck["position"][1]
         secs[arm] = (plan["tokens"] - done) / (
             plan["efficiency"] * plan["rates"][arm]
@@ -185,6 +189,7 @@ def train_arm(repo, pack, runs, arm, plan, deadline):
         "7",
         "--padded-tokens",
         str(plan["batch"]),
+        "--compile" if plan["compile"] else "--no-compile",
         "--save-every",
         "500",
         "--log-every",
@@ -286,6 +291,9 @@ def main():
         "parallel.py",
         "validation.py",
         "attention_audit.py",
+        "hf_calibrate.py",
+        "hf_train.py",
+        "sweep.py",
     )
     fingerprint = {name: sha256(HERE / name) for name in core_files}
     if a.repo:
@@ -340,6 +348,7 @@ def main():
         from attention_audit import audit_attention
 
         audit = audit_attention(read(runs / "plan.json")["batch"])
+        audit["probe"] = "native eager reference"
         print("ATTENTION_AUDIT", json.dumps(audit), flush=True)
         (runs / "attention.json").write_text(json.dumps(audit, indent=2) + "\n")
         (runs / "source.json").write_text(
@@ -386,8 +395,16 @@ def main():
         ):
             shutil.copy2(runs / dest, pack / src)
     plan = read(runs / "plan.json")
+    settings = read(pack / "manifest.json")["selection"]["settings"]
+    gpu = torch.cuda.get_device_name(0)
+    compiled = is_h200(gpu)
+    keys = ("gpu", "gpus", "batch", "compile", "loss_version")
     if (
-        plan["gpu"] != torch.cuda.get_device_name(0)
+        plan["gpu"] != gpu
+        or plan["compile"] != compiled
+        or plan.get("compile_mode") != ("blocks" if compiled else None)
+        or settings.get("compile_mode") != plan.get("compile_mode")
+        or any(settings[k] != plan[k] for k in keys)
         or plan["pack"] != sha256(pack / "manifest.json")
         or plan["geo"] != sha256(pack / "geometry/manifest.json")
     ):

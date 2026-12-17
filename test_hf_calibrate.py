@@ -7,14 +7,20 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
 import hf_calibrate as hf
+import hf_compare
+import hf_stage
+import hf_train
 import sweep
 
 
 class CalibrationTest(unittest.TestCase):
-    def calibrate(self, outcomes=(), *, deadline=None):
+    def calibrate(self, outcomes=(), *, deadline=None, gpu="fixture"):
         decisions = iter(outcomes)
         self.calls = []
 
@@ -31,9 +37,10 @@ class CalibrationTest(unittest.TestCase):
                 folder / "calibration.json",
                 {
                     "device": "cuda",
-                    "gpu": "fixture",
+                    "gpu": gpu,
                     "tiny": False,
-                    "compile": False,
+                    "compile": row["compile"],
+                    **({"compile_mode": row["compile_mode"]} if "compile_mode" in row else {}),
                     "arm": row["arm"],
                     "batch": batch,
                     "gpus": 1,
@@ -60,23 +67,92 @@ class CalibrationTest(unittest.TestCase):
             patch.object(sweep, "launch", launch),
             redirect_stdout(io.StringIO()),
         ):
-            return hf.calibrate(None, None, Path(tmp), {}, deadline=deadline)
+            return hf.calibrate(None, None, Path(tmp), {}, gpu_name=gpu, deadline=deadline)
+
+    def test_h200_compiles_both_arms_even_after_memory_fallback(self):
+        for outcomes, batch in (((), 147_456), (("safe", "safe", "oom"), 98_304)):
+            confirmed = self.calibrate(outcomes, gpu="NVIDIA H200")
+            self.assertEqual(self.calls[0], (147_456, "joint"))
+            self.assertEqual(self.calls[-3:], [(batch, "joint"), (batch, "joint"), (batch, "mlm")])
+            for row in confirmed.values():
+                self.assertTrue(row["compile"])
+                self.assertEqual(row["compile_mode"], "blocks")
+        self.assertEqual(hf.batch_grid("NVIDIA A100-SXM4-80GB"), hf.GRID)
+
+    def test_h200_promoted_plan_and_validation_require_matching_compilation(self):
+        confirmed = self.calibrate(gpu="NVIDIA H200")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(sweep, "identify", return_value={"pack": "a", "geo": "b"}),
+            patch.object(hf, "Corpus"),
+        ):
+            pack = Path(tmp)
+            geo = pack / "geometry"
+            geo.mkdir()
+            manifest = {"selection": {}, "splits": {"train": {"tokens": 512}}}
+            for folder in (pack, geo):
+                sweep.write(folder / "manifest.json", {})
+            plan = hf.promote(
+                pack, geo, pack, {"pack": "a", "geo": "b"}, manifest, {}, np.array([512]), confirmed
+            )
+            self.assertEqual(plan["compile_mode"], "blocks")
+            self.assertTrue(plan["compile"])
+            self.assertEqual(manifest["selection"]["settings"]["compile_mode"], "blocks")
+            self.assertEqual(manifest["selection"]["batch_sweep"]["grid"][0], 147_456)
+        shared = {
+            "protocol": 1,
+            "split": "valid",
+            "seed": 91,
+            "masked_by_protein": [1],
+            "mask_hash": "a" * 64,
+            "points": [{}] * 23,
+        }
+        sig = dict(plan, preset={"layers": 16}, seed=7, pairs=256)
+        mlm = dict(shared, signature=dict(sig, arm="mlm"))
+        joint = dict(shared, signature=dict(sig, arm="joint", distance_mode="full"))
+        hf_compare.check_inputs(plan, mlm, joint)
+        hf_train.check_signature(joint["signature"], "joint", plan)
+        joint["signature"]["compile_mode"] = "encoder"
+        with self.assertRaisesRegex(ValueError, "training settings"):
+            hf_compare.check_inputs(plan, mlm, joint)
+        with self.assertRaisesRegex(ValueError, "production plan"):
+            hf_train.check_signature(joint["signature"], "joint", plan)
+
+    def test_h200_image_and_price_guard(self):
+        with (
+            patch.object(hf_stage, "HfApi") as cls,
+            patch.object(hf_stage, "get_token", return_value="fixture"),
+            redirect_stdout(io.StringIO()),
+        ):
+            api = cls.return_value
+            hw = SimpleNamespace(
+                name="h200", unit_label="minute", unit_cost_micro_usd=83_333, unit_cost_usd=0.083333
+            )
+            api.list_jobs_hardware.return_value = [hw]
+            api.whoami.return_value = {"name": "fixture"}
+            api.get_credits.return_value.balance_usd = 10
+            args = ("fixture/out", "gpu", "rev", "sha", 58)
+            hf_stage.submit(*args, pack_rev="pack", gpu_flavor="h200")
+            job = api.run_job.call_args.kwargs
+            self.assertEqual(job["image"], "nvcr.io/nvidia/pytorch:25.06-py3")
+            self.assertIn("unset PIP_CONSTRAINT", job["command"][-1])
+            hw.unit_cost_micro_usd += 1
+            with self.assertRaisesRegex(ValueError, "hardware pricing"):
+                hf_stage.submit(*args, pack_rev="pack", gpu_flavor="h200")
+            api.run_job.assert_called_once()
 
     def test_default_and_generic_grid(self):
         confirmed = self.calibrate()
+        self.assertNotIn("compile_mode", confirmed["mlm"])
         self.assertIn(98_304, sweep.GRID)
-        self.assertEqual(
-            self.calls, [(98_304, "joint"), (98_304, "joint"), (98_304, "mlm")]
-        )
+        self.assertEqual(self.calls, [(98_304, "joint"), (98_304, "joint"), (98_304, "mlm")])
         self.assertEqual(
             {arm: r["batch"] for arm, r in confirmed.items()},
             {"mlm": 98_304, "joint": 98_304},
         )
 
     def test_both_arms_reconfirmed_after_memory_failure(self):
-        confirmed = self.calibrate(
-            ["oom", "safe", "low_headroom", "safe", "safe", "oom"]
-        )
+        confirmed = self.calibrate(["oom", "safe", "low_headroom", "safe", "safe", "oom"])
         self.assertEqual(
             [x[0] for x in self.calls],
             [98_304] + [65_536] * 2 + [32_768] * 3 + [16_384] * 3,

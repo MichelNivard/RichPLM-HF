@@ -41,8 +41,13 @@ def check_inputs(plan, mlm, joint):
         for k in ("batch", "rows", "tokens", "optimizer_updates")
     ):
         raise ValueError("invalid plan size")
-    if plan["loss_version"] != PROFILE_VERSION or plan["gpus"] != 1 or plan["compile"]:
-        raise ValueError("expected a single-GPU eager profile training plan")
+    if (
+        plan["loss_version"] != PROFILE_VERSION
+        or plan["gpus"] != 1
+        or type(plan["compile"]) is not bool
+        or plan.get("compile_mode") != ("blocks" if plan["compile"] else None)
+    ):
+        raise ValueError("expected a single-GPU eager or block-compiled profile plan")
     signatures = []
     for arm, curve in (("mlm", mlm), ("joint", joint)):
         sig = curve["signature"].copy()
@@ -56,6 +61,7 @@ def check_inputs(plan, mlm, joint):
             sig["seed"] != 7
             or sig.get("world_size", 1) != plan["gpus"]
             or sig.get("compile", False) != plan["compile"]
+            or sig.get("compile_mode") != plan.get("compile_mode")
             or not sig["preset"]
             or sig["pairs"] < 1
         ):
