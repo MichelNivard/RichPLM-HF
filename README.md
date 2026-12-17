@@ -2,18 +2,26 @@
 
 Train two **114M-parameter protein language models** on the same one million UniRef30 representatives. The control learns masked amino-acid prediction. The joint model learns that task alongside sequence profiles, structure profiles, local structural tokens and distances. The encoder receives only corrupted amino acids and a padding mask. Inference needs only the amino-acid sequence.
 
-This repository runs independently on Hugging Face Jobs or a single Linux GPU machine. It contains the v8 training implementation and a CPU preparation stage. Data, credentials and model weights stay outside Git.
+This repository runs independently on Hugging Face Jobs or a single Linux GPU machine. The profile-supervised training protocol is v10. A second path runs the fixed five-million-protein MLM experiment on an H200. Data, credentials and model weights stay outside Git.
 
 ## What the comparison measures
 
 | Training arm | Losses |
 | --- | --- |
 | `mlm` | Cross-entropy on the 15% of residues selected for corruption |
-| `joint` | MLM, observed 3Di, CS219, amino-acid profile KL, 3Di profile KL, global log distance, long-range log distance and scaled long-range linear distance. Each term has coefficient 1/8. |
+| `joint` | MLM, observed 3Di, CS219, amino-acid profile KL, 3Di profile KL, global log distance and long-range log distance. Each term has coefficient 1/7. |
 
 Both arms start from seed 7 with identical weights, 16 layers, width 768 and 12 heads. They see the same crops, length buckets, corruption masks and optimizer updates. Each makes one pass over 1,000,000 **training** proteins. Separate validation and test splits come from the full pinned snapshot. The optimizer is fused AdamW with a peak learning rate of 0.0003, 3% warmup and cosine decay measured in actual residues.
 
-Both profile heads supervise all supported positions, including visible and conserved positions. At depth n ≥ 2 the weight is (n − 1)/(n + 3). Each alphabet uses its own per-residue depth. Unsupported sites get zero weight. The geometry head scores all confident pairs in each crop and reuses one distance map across the three terms. Both endpoints require pLDDT ≥ 70. Long-range pairs have separation ≥ 24. The global target caps at 64 Å. Linear squared error is divided by 256.
+Both profile heads supervise all supported positions, including visible and conserved positions. At depth n ≥ 2 the weight is (n − 1)/(n + 3). Each alphabet uses its own per-residue depth. Unsupported sites get zero weight. The geometry head scores all confident pairs in each crop and uses one symmetric prediction map for both distance terms. Both minimize squared differences of log(1 + distance in Å). Both endpoints require pLDDT ≥ 70. Long-range pairs have separation ≥ 24. The global target caps at 64 Å. The long-range target and both predictions are uncapped.
+
+## Training defaults
+
+The single-GPU trainer uses BF16 autocast, fused AdamW and eager execution. Within each of the six length buckets it groups full batches into 16-residue bands, retains random partial batches and shuffles batch order. This keeps the planner’s update count fixed for a given token budget. The validation split retains the original packing and corruption masks.
+
+A replay of the five-million-protein pilot at 98,304 tokens reduced padding from 16.10% to 3.65%. It still made 11,222 updates. The earlier 32,768-token experiment made 33,706 updates. Changing batch size changes the optimization schedule in steps, even when residue exposure matches. In a short A100 benchmark of the earlier joint model, eager training processed about 94.7k, 98.1k and 100.2k residues/s at 32k, 65k and 98k tokens. Compiling the encoder reduced throughput in those trials.
+
+The trainer derives the actual sample size from a verified prepared pack. The CPU launcher below still builds the pinned one-million-protein pilot. A full-corpus run requires a complete base snapshot, a correspondingly sized prepared pack and a separate time and storage budget. The raw `train.py` default is also 98,304. Profile-free packs select five terms (v9) and omit the two profile heads. Use a fresh run directory and recalibrate existing input packs. Old checkpoints remain loadable for inference with `model.load_checkpoint_model`. Resume a historical training run with its original source and data.
 
 ## Run on Hugging Face Jobs
 
@@ -40,7 +48,7 @@ The exclusion catalog is prepared locally. Its FASTA must have the expected SHA-
 Set a new output name under your personal account. A dry run checks the launch arguments. Adding `--execute` creates the private output repository and submits a billable job.
 
 ```bash
-export OUT="YOUR_HF_USERNAME/RichPLM-Pilot-1M-v8"
+export OUT="YOUR_HF_USERNAME/RichPLM-Pilot-1M-v10"
 python launch.py cpu --repo "$OUT" --mmseqs work/mmseqs/bin/mmseqs
 python launch.py cpu --repo "$OUT" --mmseqs work/mmseqs/bin/mmseqs --execute
 python launch.py status --repo "$OUT"
@@ -60,7 +68,9 @@ python launch.py status --repo "$OUT"
 
 The default estimate allows up to $24 for this experiment across CPU and GPU compute. The launcher checks rates, reserves startup time, counts earlier jobs with the same output repository, disables automatic retries and caps the GPU job at 478 minutes. The GPU queue window is six hours. The paid runtime limit is separate. A confirmed capacity timeout before a worker starts uses no compute. The accounting depends on the job history visible to your account. Use a dedicated repository and submit from one client at a time. The estimate excludes any storage charges. Check [Hugging Face pricing](https://huggingface.co/docs/hub/en/jobs-pricing) before use.
 
-Calibration tests 8,192, 16,384 and 32,768 padded tokens, starting with two 512-residue stress batches. It selects the smallest safe joint batch within 5% of peak throughput, then confirms both arms independently. A safe result requires at least 60 seconds of steady measurements and at most 90% reserved GPU memory. Calibration weights are discarded. The job estimates both full passes at 90% of measured throughput and keeps an additional 12-minute reserve. If the pair does not fit, training stops before the first update. The cohort and objectives stay fixed.
+Calibration tries **98,304 padded tokens per optimizer update** first. It checks the longest sequences, confirms both arms separately, and falls back to 65,536, 32,768, 16,384 or 8,192 only on out-of-memory errors or more than 90% reserved GPU memory. Check `runs/plan.json` for the selected batch. Each trial must record 60 seconds of steady throughput. Calibration weights are discarded. Both arms must fit the remaining time at 90% of measured speed with a 12-minute reserve.
+
+The GPU job records the PyTorch attention operators and selected backend in `runs/attention.json` for one representative training batch with padding. To inspect another shape, run `python attention_audit.py --padded-tokens 98304 --length 512`. Different masks, shapes or hardware can change dispatch.
 
 ### 3. Read results or resume
 
@@ -103,6 +113,49 @@ python hf_compare.py work/experiment/runs
 
 Preparation checks for 110 GB free. If you split CPU and GPU machines, transfer the entire `work/experiment/prepared/` directory and install the Python dependencies on the GPU machine. Use `--calibration-only` on the first invocation of `hf_train.py` to stop at the measured plan. Reuse the same directory to continue. Set your provider's own billing limit on other cloud machines.
 
+## H200 speed trials
+
+The [public measurements](https://huggingface.co/MichelNivard/RichPLM-H200-speed/tree/main/speed) include two BF16 baselines. `native` uses PyTorch's encoder, while `bf16` uses the same explicit attention and projection layout as `torchao`. Compare `bf16` with `torchao` to isolate dynamic FP8 projection overhead. The Transformer Engine trials also change the implementation of the projections. `te_fused` fuses layer normalization and `te_flash` additionally packs attention within each protein.
+
+Replay requires read access to the private 1M pack pinned in `speed.py`. For measurements on your own prepared pack, use the local benchmark below. To replay on one Hugging Face H200, set a fresh output repository under your account. The first command checks the budget and builds the bundle locally. The second submits a billable job. Omit `--public` for private results.
+
+```bash
+export SPEED_OUT="YOUR_HF_USERNAME/RichPLM-H200-speed"
+python launch_speed.py --repo "$SPEED_OUT" --public
+python launch_speed.py --repo "$SPEED_OUT" --public --execute
+```
+
+The default plan runs ten trials in separate processes on one GPU with a 48-minute job timeout. It starts with both BF16 baselines, then tests FP8 scaling, fusion, attention, compilation and a larger batch. It substitutes other configurations after failures. Check `runs` and `failed` in `speed/results.json` for actual coverage. To run just the three precision controls, add `--trials native,bf16,torchao`. Use `--retry` only after a failed job. The launcher limits total estimated compute under one output name to $6 including reserves.
+
+Each trial resets weights and optimizer state, trains for 24 warmup and 104 timed updates, then scores the same masked sites with the native model. Rates count real residues and include batch preparation, forward and backward passes, clipping and optimizer updates. Warmup, validation and uploads are excluded. Check `batch_hash` and `total_residues` before comparing losses. The 147,456-token test sees more examples than the 98,304-token controls. A falling finite loss over 128 updates is only an early stability check. The benchmark saves measurements and discards weights.
+
+## H200 FP8 MLM pilot
+
+The separate launcher trains one 114M model on the two original snapshots, preserving the first one million proteins and the four-million-protein extension, AdamW state, learning-rate restart and fixed validation masks. It requires read access to the original private 1M pack and the 5M extension. Only the model owner or a collaborator with the necessary access can replay this exact cohort. The final four million proteins received no additional similarity screen.
+
+On a client with the dependencies above and an authenticated HF account, use a new personal output name. The first command performs a dry run. The second submits one billable job and publishes the code, optimizer state, checkpoints, metrics and comparison in the requested public repository. Omit `--public` for private outputs.
+
+```bash
+export FP8_OUT="YOUR_HF_USERNAME/RichPLM-5M-MLM-H200-FP8"
+python launch_fp8.py --repo "$FP8_OUT" --public
+python launch_fp8.py --repo "$FP8_OUT" --public --execute
+```
+
+The launcher limits total estimated cost to $13, including failed attempts under that output name. Use `--resume` with the same visibility to retry a failed attempt. It trains with PyTorch 2.8.0 and TorchAO 0.13.0. The query/key/value projection, attention output and two feedforward projections per block use dynamic FP8 scaling. Attention uses PyTorch SDPA with BF16 autocast. Validation and inference use the native master model. The trainer verifies hardware scaled matrix multiplies on the first step of each stage. Read `fp8/second/final.pt`, `fp8/second/operators.json` and `comparison/mlm.json` in the output repository. Only the 1M and 5M endpoints have exact exposure parity with the earlier A100 run. Training batches and training masks change.
+
+### Isolate precision overhead on one GPU
+
+Install the pinned TorchAO alongside PyTorch 2.8.0 on a suitable GPU. The following local benchmark uses the same real batches for every setting. It discards trial weights, saves no data and submits no cloud jobs. Compare `batch_hash`, `residues_s`, peak memory and warmup time. The native arm uses the stock BF16 encoder. The other two arms use the same explicit attention layout to isolate projection precision. Compilation may add overhead when shapes vary.
+
+```bash
+python -m pip install --no-deps torchao==0.13.0
+export PACK=work/experiment/prepared/pack
+python benchmark_precision.py "$PACK" --precision native
+python benchmark_precision.py "$PACK" --precision bf16
+python benchmark_precision.py "$PACK" --precision fp8
+python benchmark_precision.py "$PACK" --precision fp8 --compile
+```
+
 ## Data provenance and exclusions
 
 * [Base snapshot](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/tree/c64a42115b909f2b8b100c0d8c72cdf97f54c886) has 13,907,411 published representatives in 157 verified shards. It is an intermediate snapshot of the larger collection.
@@ -115,6 +168,7 @@ Preparation checks for 110 GB free. If you split CPU and GPU machines, transfer 
 
 ```bash
 # With torch and pyarrow installed, this uses synthetic data and CPU only.
+OMP_NUM_THREADS=2 python -m unittest discover -v
 OMP_NUM_THREADS=2 python smoke_profiles.py
 ```
 

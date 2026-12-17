@@ -3,20 +3,18 @@
 # v1: legacy distance loss. v2: equal-weight distances, masked 3Di.
 # v3: equal-weight distances, 3Di at every labeled residue.
 # v4: add independent dense CS219 supervision to the joint arm.
-# v5: uncapped geometry and a third, linear long-range loss.
-# v6: cap both sides of the global log term only.
-# v7: restore the 64 Å target-only cap in the global log term.
-LOSS_VERSION = 7  # UniRef30 packs without companion profiles
-PROFILE_VERSION = 8  # Same geometry, plus two independent profile losses in joint
+# v9 and v10 share two squared log-distance errors. Only the global target
+# is capped at 64 Å. The long-range target and both predictions are uncapped.
+LOSS_VERSION = 9  # Five joint terms without companion profiles.
+PROFILE_VERSION = 10  # Seven joint terms with both profile KL losses.
 CURRENT_VERSIONS = (LOSS_VERSION, PROFILE_VERSION)
 PROFILE_NAMES = ("aa", "three_di")
 PROFILE_K = 4.0
 GLOBAL_CAP_A = 64.0
-# Fixed before training from the encoder-output gradient audit in EXPERIMENT.md.
-# Coordinates, predictions and raw metrics stay in Å. Only the loss is scaled.
-LINEAR_MSE_SCALE = 1.0 / (16.0**2)
 CS219_STATES = 219
 BUCKETS = (64, 128, 192, 256, 384, 512)
+LENGTH_GROUP = 16
+DEFAULT_PADDED_TOKENS = 98_304
 PRIMARY = ("mlm", "joint")
 OPTIONAL = ("distance", "tokens")
 GEOMETRY = ("joint", "distance")

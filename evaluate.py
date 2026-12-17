@@ -297,7 +297,7 @@ def main():
         summary[f"macro_{key}_gain_over_aa_only"] = (
             summary[f"macro_{key}"] - summary[f"macro_{key}_aa_only"] if labeled else None
         )
-    if version == PROFILE_VERSION and ck["signature"]["arm"] == "joint":
+    if version in (8, PROFILE_VERSION) and ck["signature"]["arm"] == "joint":
         summary["native_profiles"] = profile_metrics(model, data, panel, a.device)
     (a.out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary))

@@ -51,7 +51,7 @@ def stage(repo, phase, *, mmseqs=None, catalog=None):
             }
         )
     elif phase == "gpu":
-        for n in ("hf_calibrate.py", "hf_train.py", "hf_compare.py"):
+        for n in ("hf_calibrate.py", "hf_train.py", "hf_compare.py", "attention_audit.py"):
             files[n] = SOURCE / n
     else:
         raise ValueError(phase)

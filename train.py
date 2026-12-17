@@ -18,9 +18,9 @@ from fetch import sha256
 from model import Preset, ProteinTransformer
 from objectives import step_loss
 from protocol import (
+    DEFAULT_PADDED_TOKENS,
     GEOMETRY,
-    LINEAR_MSE_SCALE,
-    LOSS_VERSION,
+    LENGTH_GROUP,
     OPTIONAL,
     PRIMARY,
     PROFILE_VERSION,
@@ -80,7 +80,7 @@ def main():
         required=True,
         help="common total non-padding residue presentations",
     )
-    parser.add_argument("--padded-tokens", type=int, default=8192)
+    parser.add_argument("--padded-tokens", type=int, default=DEFAULT_PADDED_TOKENS)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument(
         "--distance-mode",
@@ -178,6 +178,7 @@ def main():
     signature = dict(
         arm=args.arm,
         loss_version=data.loss_version,
+        length_group=LENGTH_GROUP,
         preset=preset.to_dict(),
         seed=args.seed,
         batch=args.padded_tokens,
@@ -208,16 +209,8 @@ def main():
     if latest.exists():
         ck = torch.load(latest, map_location="cpu", weights_only=False)
         # A resumed run must keep the objective used for its preceding updates.
-        signature["loss_version"] = ck["signature"].setdefault("loss_version", 1)
-        versions = (4, 5, 6, LOSS_VERSION) if data.loss_version >= 4 else (1, 2, 3)
-        if args.arm in OPTIONAL:
-            versions = (5, 6, LOSS_VERSION)
-        if profiles:
-            versions = (PROFILE_VERSION,)
-        if args.calibration and signature["loss_version"] != data.loss_version:
-            raise ValueError("start fresh calibration after changing the objective")
-        if signature["loss_version"] not in versions:
-            raise ValueError("checkpoint objectives incompatible with this pack")
+        if ck["signature"].get("loss_version") != data.loss_version:
+            raise ValueError("Checkpoint loss protocol differs from the current run")
         if (
             selection.get("kind") == "production"
             and signature["loss_version"] != selection["settings"]["loss_version"]
@@ -364,9 +357,6 @@ def main():
                     peak_GiB=torch.cuda.max_memory_allocated(device) / 2**30 if use_cuda else 0,
                     **{key: float(val) for key, val in parts.items()},
                 )
-                if "distance_long_linear" in row:
-                    row["distance_long_mse_A2"] = row["distance_long_linear"] / LINEAR_MSE_SCALE
-                    row["distance_long_linear_scale"] = LINEAR_MSE_SCALE
                 if rank == 0:
                     print(json.dumps(row), flush=True)
                     with (args.run / "steps.jsonl").open("a") as out:

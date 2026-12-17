@@ -9,7 +9,6 @@ import torch.nn.functional as F
 from protocol import (
     GEOMETRY,
     GLOBAL_CAP_A,
-    LINEAR_MSE_SCALE,
     LOSS_VERSION,
     OPTIONAL,
     PRIMARY,
@@ -80,7 +79,7 @@ def sampled_distance(model, hidden, xyz, valid, count, generator):
     scores, target, use, _ = sampled_predictions(
         model, hidden, xyz, valid, count, generator, legacy=True
     )
-    errors, _, _ = pair_errors(scores, target, 1)
+    errors, _ = pair_errors(scores, target, 1)
     return (errors * use).sum() / use.sum().clamp_min(1), use.sum()
 
 
@@ -110,36 +109,35 @@ def full_predictions(model, hidden, xyz, valid):
 
 
 def distance_angstrom(scores):
-    # One unbounded positive distance for all three losses. Avoid exp overflow
+    # One unbounded positive distance for both log losses. Avoid exp overflow
     # when early, untrained bilinear scores are large.
     # Set the head scale to 10 Å per unit of softplus output.
     return 10.0 * F.softplus(scores.float())
 
 
 def pair_errors(scores, target, version, *, probe=False):
-    """Return global log, long-range log and raw linear squared errors."""
+    """Return global and long-range squared errors in log(1 + distance)."""
     if version < 5:  # Historical heads predicted log-distance directly.
         error = (scores - target.clamp_max(64).log1p()).square()
-        return error, error, None
-    predicted = distance_angstrom(scores)
-    log_pred, log_true = predicted.log1p(), target.log1p()
+        return error, error
+    log_pred, log_true = distance_angstrom(scores).log1p(), target.log1p()
     log_error = (log_pred - log_true).square()
     if probe:
         # The independent evaluation probe retains its uncapped v5 objective.
-        return log_error, log_error, None
+        return log_error, log_error
     global_error = log_error
     if version >= 6:
-        # Only v6 clipped the prediction. Keep its behavior for resumed runs.
+        # Only the historical v6 objective clipped the prediction.
         global_pred = log_pred.clamp_max(LOG_CAP) if version == 6 else log_pred
         # min(log(1 + d), log(65)) = log(1 + min(d, 64)).
         global_error = (global_pred - log_true.clamp_max(LOG_CAP)).square()
-    return global_error, log_error, (predicted - target).square()
+    return global_error, log_error
 
 
 def full_errors(model, hidden, xyz, valid, loss_version=LOSS_VERSION):
     """Full-map errors for the frozen-encoder probe and v1 training."""
     scores, target, use, separation = full_predictions(model, hidden, xyz, valid)
-    errors, _, _ = pair_errors(scores, target, loss_version, probe=True)
+    errors, _ = pair_errors(scores, target, loss_version, probe=True)
     return errors, use, separation
 
 
@@ -289,18 +287,13 @@ def step_loss(
                 scores, target, use, separation = sampled_predictions(
                     model, h, xyz, valid, pairs, gen
                 )
-            global_log, long_log, linear = pair_errors(scores, target, loss_version)
+            global_log, long_log = pair_errors(scores, target, loss_version)
             losses["distance_global"], counts["eligible_pairs"] = protein_mean(global_log, use)
             distant = use & (separation >= LONG_RANGE)
             losses["distance_long"], counts["eligible_long_pairs"] = protein_mean(long_log, distant)
-            if linear is not None:
-                raw_mse, _ = protein_mean(linear, distant)
-                losses["distance_long_linear"] = raw_mse * LINEAR_MSE_SCALE
             if shard is not None:
                 weights["distance_global"] = use.flatten(1).any(1).sum()
                 weights["distance_long"] = distant.flatten(1).any(1).sum()
-                if linear is not None:
-                    weights["distance_long_linear"] = weights["distance_long"]
     if shard is not None:
         # DDP averages gradients across ranks. Normalize by global label counts
         # (or eligible protein counts for distance), even for a sparse tail batch.

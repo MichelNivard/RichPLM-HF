@@ -5,8 +5,16 @@ from pathlib import Path
 
 import numpy as np
 import torch
+
 from fetch import sha256
-from protocol import BUCKETS, CS219_STATES, PROFILE_NAMES, PROFILE_VERSION, pack_loss_version
+from protocol import (
+    BUCKETS,
+    CS219_STATES,
+    LENGTH_GROUP,
+    PROFILE_NAMES,
+    PROFILE_VERSION,
+    pack_loss_version,
+)
 
 
 class Corpus:
@@ -40,7 +48,11 @@ class Corpus:
             if len(self.ptr) != len(self.length):
                 raise ValueError("incomplete geometry index")
 
-    def batches(self, seed, epoch, padded_tokens, geom_only=False):
+    def batches(self, seed, epoch, padded_tokens, geom_only=False, *, group_lengths=True):
+        """Group full batches by length while keeping the planner's batch counts.
+
+        Validation disables grouping to reproduce its original fixed-mask panel.
+        """
         rng = np.random.default_rng([seed, epoch])
         cuts = BUCKETS
         starts, pools, sizes = [], [], []
@@ -51,8 +63,16 @@ class Corpus:
                 eligible &= self.ptr >= 0
             pool = np.flatnonzero(eligible).astype(np.int32)
             rng.shuffle(pool)
-            pools.append(pool)
             size = max(1, padded_tokens // hi)
+            # Reserve a random partial batch before sorting. Otherwise the tail,
+            # which gets a whole optimizer step, would always contain the longest
+            # proteins. Stable sorting retains the shuffle within each band.
+            full = len(pool) - len(pool) % size
+            if group_lengths and full > size:
+                rows = pool[:full]
+                band = (self.length[rows] - 1) // LENGTH_GROUP
+                rows[:] = rows[np.argsort(band, kind="stable")]
+            pools.append(pool)
             sizes.append(size)
             starts.append(np.arange(0, len(pool), size, dtype=np.int32))
             low = hi

@@ -15,9 +15,9 @@ import torch
 from batches import Corpus
 from fetch import sha256
 from model import Preset, ProteinTransformer, load_checkpoint_model
-from objectives import corrupt, profile_kl, profile_weight, step_loss
+from objectives import corrupt, pair_errors, profile_kl, profile_weight, step_loss
 import profiles
-from protocol import PROFILE_VERSION
+from protocol import DEFAULT_PADDED_TOKENS, LOSS_VERSION, PROFILE_VERSION
 import hashlib
 import json
 import sweep
@@ -91,14 +91,14 @@ def fake_trial(folder, pack, geo, row, minutes):
     # Synthetic measurements only. An unsafe candidate is deliberately fastest.
     g, n = row["gpus"], row["per_gpu"]
     assert row["batch"] == g * n
-    if n >= 65536:
+    if n > DEFAULT_PADDED_TOKENS:
         return "oom"
     if row["stage"] == "confirm-4" and row["trial"] == "final":
         return "timeout"
     if row["compile"] and n == 4096:
         return "failed"
     fraction = 0.91 if n == 32768 else 0.90
-    rate = {4096: 75, 8192: 94, 16384: 100, 32768: 300}[n] * g
+    rate = {4096: 75, 8192: 94, 32768: 300}.get(n, 100) * g
     if row["compile"]:
         rate *= 1.25
     if row["arm"] == "mlm":
@@ -184,6 +184,17 @@ def fixture(root):
 
 
 def gradients(data):
+    # Test the target-only global cap and the uncapped long-range term.
+    scores = torch.tensor([1.0, 9.0])
+    target = torch.tensor([20.0, 120.0])
+    predicted_log = (10 * torch.nn.functional.softplus(scores)).log1p()
+    for version in (LOSS_VERSION, PROFILE_VERSION):
+        global_log, long_log = pair_errors(scores, target, version)
+        torch.testing.assert_close(
+            global_log, (predicted_log - target.clamp_max(64).log1p()).square()
+        )
+        torch.testing.assert_close(long_log, (predicted_log - target.log1p()).square())
+
     torch.manual_seed(33)
     model = ProteinTransformer(Preset(16, 1, 2, 32, 4), profiles=True).eval()
     batch = data.get(
@@ -215,17 +226,22 @@ def gradients(data):
         )
 
     loss, metrics = step(model)
-    terms = (
+    shared = (
         "mlm",
         "3di",
         "cs219",
         "distance_global",
         "distance_long",
-        "distance_long_linear",
-        "aa_profile",
-        "three_di_profile",
     )
-    torch.testing.assert_close(loss, sum(metrics[k] for k in terms) / 8)
+    profile_terms = ("aa_profile", "three_di_profile")
+    terms = shared + profile_terms
+    assert {k for k in metrics if k.startswith("distance_")} == set(shared[-2:])
+    torch.testing.assert_close(loss, sum(metrics[k] for k in terms) / 7)
+    plain_loss, plain = step_loss(
+        model, batch[:5], "joint", 7, 0, 16, loss_version=LOSS_VERSION
+    )
+    assert not set(profile_terms).intersection(plain)
+    torch.testing.assert_close(plain_loss, sum(metrics[k] for k in shared) / 5)
     assert (
         metrics["aa_profile_labels"] == (n >= 2).sum()
         and metrics["three_di_profile_labels"] == (m >= 2).sum()
@@ -238,11 +254,11 @@ def gradients(data):
         targets[2 * k][i, j] = targets[2 * k][i, j].roll(1)
         _, other = step(model, (*batch[:5], tuple(targets)))
         for name in terms:
-            assert (other[name] != metrics[name]).item() == (name == terms[6 + k])
+            assert (other[name] != metrics[name]).item() == (name == profile_terms[k])
     for arm in ("mlm", "tokens", "distance"):
         _, control = step(model, batch[:5], arm)
         torch.testing.assert_close(control["mlm"], metrics["mlm"])
-        assert not set(terms[-2:]).intersection(control)
+        assert not set(profile_terms).intersection(control)
     _, missing = step(model, (*batch[:5], tuple(torch.zeros_like(x) for x in batch[5])))
     assert missing["aa_profile"] == missing["three_di_profile"] == 0
     # Three real rows split over four ranks, one empty and one entirely unsupported.
@@ -340,6 +356,10 @@ def main():
         sweep.initialize(logs, cal, geo)
         with patch("sweep.launch", side_effect=fake_trial):
             sweep.stage(logs, cal, geo, 1, True)
+            assert any(
+                row["per_gpu"] == DEFAULT_PADDED_TOKENS and row["status"] == "ok"
+                for row in sweep.read(logs / "scan/done.json")
+            )
             for g in (1, 2, 4):
                 sweep.stage(logs, cal, geo, g)
         freeze = ("cohort.py", pool, screen, prod, "--calibration", logs)

@@ -13,9 +13,9 @@ import time
 
 from budget import steady_rate
 from fetch import sha256
-from protocol import CURRENT_VERSIONS, PRIMARY, pack_loss_version
+from protocol import CURRENT_VERSIONS, DEFAULT_PADDED_TOKENS, PRIMARY, pack_loss_version
 
-GRID = (4096, 8192, 16384, 32768, 65536, 131072)
+GRID = (4096, 8192, 16384, 32768, 65536, DEFAULT_PADDED_TOKENS, 131072)
 MEMORY_LIMIT = 0.90
 NEAR_PEAK = 0.95
 SLOTS = (1, 2, 4)

@@ -13,6 +13,7 @@ import tempfile
 import time
 
 from fetch import sha256
+from protocol import PROFILE_VERSION
 
 HERE = Path(__file__).resolve().parent
 ARMS = ("mlm", "joint")
@@ -36,8 +37,8 @@ def verify_pack(root):
             raise ValueError(f"Corrupt pack file {name}")
     pack = root / "pack"
     m = read(pack / "manifest.json")
-    if m["splits"]["train"]["rows"] != 1_000_000 or not m.get("profiles"):
-        raise ValueError("Expected exactly 1M rows with v8 profiles")
+    if m["splits"]["train"]["rows"] <= 0 or not m.get("profiles"):
+        raise ValueError("Expected a nonempty training pack with both profiles")
     src = m["selection"]["source"]
     for file in ("pool", "screen", "catalog"):
         if sha256(root / (file + ".json")) != src[file]:
@@ -111,7 +112,7 @@ def confirm_final(folder, plan):
         raise ValueError("Checkpoint stops short of one exact pass")
     if (
         sig["arm"] != folder.name
-        or sig["loss_version"] != 8
+        or sig["loss_version"] != PROFILE_VERSION
         or sig["seed"] != 7
         or any(sig[k] != plan[k] for k in ("pack", "geo", "batch", "tokens"))
     ):
@@ -284,6 +285,7 @@ def main():
         "protocol.py",
         "parallel.py",
         "validation.py",
+        "attention_audit.py",
     )
     fingerprint = {name: sha256(HERE / name) for name in core_files}
     if a.repo:
@@ -314,7 +316,7 @@ def main():
                 "Reserve at least 19 minutes for calibration after staging"
             )
         try:
-            run("hf_calibrate.py", pack, runs)
+            run("hf_calibrate.py", pack, runs, "--deadline", deadline - SAVE_MARGIN)
         except Exception:
             if (runs / "calibrate").exists():
                 logs = sorted(
@@ -335,6 +337,11 @@ def main():
             ("geometry.json", "geometry/manifest.json"),
         ):
             shutil.copy2(pack / src, runs / dest)
+        from attention_audit import audit_attention
+
+        audit = audit_attention(read(runs / "plan.json")["batch"])
+        print("ATTENTION_AUDIT", json.dumps(audit), flush=True)
+        (runs / "attention.json").write_text(json.dumps(audit, indent=2) + "\n")
         (runs / "source.json").write_text(
             json.dumps(
                 dict(

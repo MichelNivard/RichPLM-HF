@@ -19,7 +19,7 @@ class MaskedPanel:
         self.batches = []
         self.counts = np.zeros(len(data.length), dtype=np.int64)
         digest = hashlib.sha256()
-        for rows in data.batches(seed, 1, 4096):
+        for rows in data.batches(seed, 1, 4096, group_lengths=False):
             aa, good, _, _ = data.get(rows, False, False, "cpu")
             inputs = aa.clone()
             targets = torch.full_like(aa, -100)

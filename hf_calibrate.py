@@ -1,4 +1,4 @@
-"""Calibrate one GPU and promote an exact 1M-row v8 calibration pack in place.
+"""Calibrate one GPU and promote a profile-supervised calibration pack in place.
 
 Usage: python hf_calibrate.py /work/pack /work/runs
 Run once on a fresh local copy. The last output, runs/plan.json, signals success.
@@ -7,8 +7,10 @@ Run once on a fresh local copy. The last output, runs/plan.json, signals success
 import argparse
 import fcntl
 import json
+import math
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,11 +20,10 @@ import sweep
 from batches import Corpus
 from cohort import updates
 from fetch import sha256
-from protocol import PRIMARY, PROFILE_NAMES, PROFILE_VERSION
+from protocol import DEFAULT_PADDED_TOKENS, PRIMARY, PROFILE_NAMES, PROFILE_VERSION
 from train import stress_rows
 
-ROWS = 1_000_000
-GRID = (8192, 16384, 32768)
+GRID = (DEFAULT_PADDED_TOKENS, 65_536, 32_768, 16_384, 8_192)
 EFFICIENCY = 0.90
 # sweep.launch reserves two minutes of the slot for startup/teardown margins.
 SLOT_MINUTES = 4
@@ -31,8 +32,8 @@ SLOT_MINUTES = 4
 def preflight(pack, geo, identity):
     manifest = sweep.read(pack / "manifest.json")
     train = manifest["splits"]["train"]
-    if identity["loss_version"] != PROFILE_VERSION or train["rows"] != ROWS:
-        raise ValueError(f"expected a v8 calibration pack with exactly {ROWS:,} training rows")
+    if identity["loss_version"] != PROFILE_VERSION or train["rows"] <= 0:
+        raise ValueError(f"expected a v{PROFILE_VERSION} pack with training rows")
     source = identity["cohort_source"]
     if (
         source["seed"] != 7
@@ -41,7 +42,7 @@ def preflight(pack, geo, identity):
     ):
         raise ValueError("inconsistent profile source or unexpected training seed")
     rows = pack / "source_rows.bin"
-    if rows.stat().st_size != ROWS * 4 or sha256(rows) != manifest["rows_sha256"]:
+    if rows.stat().st_size != train["rows"] * 4 or sha256(rows) != manifest["rows_sha256"]:
         raise ValueError("changed training rows")
     indices = np.fromfile(rows, dtype="<i4")
     if indices[0] < 0 or np.any(indices[1:] <= indices[:-1]):
@@ -70,10 +71,15 @@ def preflight(pack, geo, identity):
     return manifest, geom, data.length
 
 
-def calibrate(pack, geo, dest, identity):
+def calibrate(pack, geo, dest, identity, *, deadline=None):
+    """Pick the first batch that passes a fresh joint scan and both confirmations."""
     trials = []
+    gpu = None
 
     def trial(stage, arm, batch):
+        nonlocal gpu
+        if deadline is not None and deadline - time.monotonic() < 60 * SLOT_MINUTES:
+            raise RuntimeError("too little time remains for another calibration trial")
         folder = dest / stage / str(batch) / arm
         folder.mkdir(parents=True)
         row = {
@@ -95,28 +101,30 @@ def calibrate(pack, geo, dest, identity):
         print(json.dumps(row), flush=True)
         if row["status"] not in ("ok", "low_headroom", "oom"):
             raise RuntimeError(f"calibration failed, inspect {folder / 'train.log'}")
+        if row["status"] != "oom":
+            if not row["gpu"] or gpu is not None and row["gpu"] != gpu:
+                raise RuntimeError("GPU model changed during calibration")
+            gpu = row["gpu"]
         return row
 
     for batch in GRID:
-        if trial("scan", "joint", batch)["status"] == "oom":
-            break
-    best = sweep.choose(trials)
-    if best is None:
-        raise RuntimeError("no joint batch passed the memory and throughput checks")
-    batch = best["batch"]
-    confirmed = {}
-    for arm in ("joint", "mlm"):
-        row = trial("confirm", arm, batch)
-        if row["status"] != "ok":
-            raise RuntimeError(f"unsafe {arm} confirmation at {batch} padded tokens")
-        confirmed[arm] = row
-    if not best["gpu"] or any(r["gpu"] != best["gpu"] for r in trials if "gpu" in r):
-        raise RuntimeError("GPU model changed during calibration")
-    for arm, row in confirmed.items():
-        actual = sweep.metrics(dest / "confirm" / str(batch) / arm, identity, row)
-        if any(row[k] != value for k, value in actual.items()):
-            raise RuntimeError(f"{arm} confirmation changed")
-    return confirmed
+        # Only memory pressure allows a smaller batch. A time limit, training
+        # failure, or invalid measurement cannot be treated as a memory signal.
+        if trial("scan", "joint", batch)["status"] != "ok":
+            continue
+        joint = trial("confirm", "joint", batch)
+        if joint["status"] != "ok":
+            continue
+        mlm = trial("confirm", "mlm", batch)
+        if mlm["status"] != "ok":
+            continue
+        confirmed = {"joint": joint, "mlm": mlm}
+        for arm, row in confirmed.items():
+            actual = sweep.metrics(dest / "confirm" / str(batch) / arm, identity, row)
+            if any(row[k] != value for k, value in actual.items()):
+                raise RuntimeError(f"{arm} confirmation changed")
+        return confirmed
+    raise RuntimeError("no batch passed memory checks for both arms")
 
 
 def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
@@ -139,7 +147,7 @@ def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
     manifest["selection"].update(
         kind="production",
         settings=settings,
-        proteins=ROWS,
+        proteins=len(lengths),
         residues=tokens,
         optimizer_updates=steps,
         rates=rates,
@@ -148,7 +156,7 @@ def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
         projected_hours_by_arm=hours,
         batch_sweep={
             "grid": GRID,
-            "near_peak": sweep.NEAR_PEAK,
+            "policy": "first-safe-pair",
             "memory_limit": sweep.MEMORY_LIMIT,
         },
     )
@@ -165,7 +173,7 @@ def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
             "rates": rates,
             "batch": batch,
             "tokens": tokens,
-            "rows": ROWS,
+            "rows": len(lengths),
             "optimizer_updates": steps,
             "seconds": seconds,
             "startup_seconds": startup,
@@ -200,7 +208,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
     parser.add_argument("runs", type=Path)
+    parser.add_argument("--deadline", type=float, help="local monotonic deadline in seconds")
     args = parser.parse_args()
+    if args.deadline is not None and not math.isfinite(args.deadline):
+        parser.error("--deadline must be finite")
     pack, runs = args.pack.resolve(), args.runs.resolve()
     geo = pack / "geometry"
     if (
@@ -221,7 +232,7 @@ def main():
         dest.mkdir()
         for name, source in (("pack", pack), ("geometry", geo)):
             (dest / f"{name}.json").write_bytes((source / "manifest.json").read_bytes())
-        confirmed = calibrate(pack, geo, dest, identity)
+        confirmed = calibrate(pack, geo, dest, identity, deadline=args.deadline)
         plan = promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed)
         print(json.dumps(plan, indent=2), flush=True)
     finally:

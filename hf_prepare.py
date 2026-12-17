@@ -47,7 +47,7 @@ def upload(repo, folder):
                 folder_path=folder,
                 repo_id=repo,
                 path_in_repo="prepared",
-                commit_message="Freeze screened one-million-protein v8 inputs",
+                commit_message="Freeze screened one-million-protein inputs",
             )
             print("PREPARED_REVISION", commit.oid, flush=True)
             return
