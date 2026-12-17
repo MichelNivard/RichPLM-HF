@@ -73,6 +73,11 @@ def main():
     p.add_argument(
         "--mmseqs", type=Path, help="Path to a standalone Linux x86_64 MMseqs2 binary"
     )
+    p.add_argument(
+        "--profiles",
+        action="store_true",
+        help="CPU preparation only. Add AA and 3Di profile supervision to the five joint losses.",
+    )
     p.add_argument("--max-usd", type=Decimal, default=Decimal("24"))
     p.add_argument(
         "--flavor",
@@ -87,6 +92,8 @@ def main():
         "--execute", action="store_true", help="Stage files and start billable compute"
     )
     a = p.parse_args()
+    if a.profiles and a.action != "cpu":
+        p.error("Use --profiles during CPU preparation. GPU runs follow the frozen pack.")
     api = HfApi()
     owner = api.whoami()["name"]
     if not re.fullmatch(re.escape(owner) + "/[a-zA-Z0-9._-]+", a.repo):
@@ -159,6 +166,7 @@ def main():
             or sha256(a.catalog / "holdout.fasta") != HOLDOUT
         ):
             p.error("Supply MMseqs2 and the verified four-panel catalog")
+        print("Joint training:", "seven losses with profiles" if a.profiles else "five losses")
     print(
         f"{a.action} timeout {minutes} min. Maximum including reserved time ${(spent + (minutes + 2) * price) / 1e6:.4f}",
         flush=True,
@@ -178,6 +186,7 @@ def main():
         pack_rev=pack,
         resume_rev=resume,
         gpu_flavor=hardware,
+        profiles=a.profiles,
     )
 
 

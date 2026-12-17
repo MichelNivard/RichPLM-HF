@@ -237,9 +237,7 @@ def gradients(data):
     terms = shared + profile_terms
     assert {k for k in metrics if k.startswith("distance_")} == set(shared[-2:])
     torch.testing.assert_close(loss, sum(metrics[k] for k in terms) / 7)
-    plain_loss, plain = step_loss(
-        model, batch[:5], "joint", 7, 0, 16, loss_version=LOSS_VERSION
-    )
+    plain_loss, plain = step_loss(model, batch[:5], "joint", 7, 0, 16)
     assert not set(profile_terms).intersection(plain)
     torch.testing.assert_close(plain_loss, sum(metrics[k] for k in shared) / 5)
     assert (
@@ -332,6 +330,14 @@ def main():
             "--profiles",
             companion,
         )
+        plain = root / "no-profiles"
+        run("cohort.py", pool, screen, plain, "--calibration-size", 100000)
+        default = sweep.read(plain / "manifest.json")
+        assert default["joint_loss_version"] == LOSS_VERSION
+        assert "profiles" not in default and "profiles" not in default["selection"]["source"]
+        assert not list((plain / "train").glob("*_profile.*"))
+        assert sweep.identify(plain, plain / "geometry")["loss_version"] == LOSS_VERSION
+        assert sha256(plain / "source_rows.bin") == sha256(cal / "source_rows.bin")
         geo = cal / "geometry"
         data = Corpus(cal, "train", geo)
         assert data.loss_version == PROFILE_VERSION and len(data.length) == 49

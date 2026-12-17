@@ -17,6 +17,7 @@ import hf_compare
 import hf_stage
 import hf_train
 import sweep
+from protocol import CS219_STATES, LOSS_VERSION, PROFILE_NAMES, PROFILE_VERSION
 
 
 class CalibrationTest(unittest.TestCase):
@@ -81,20 +82,25 @@ class CalibrationTest(unittest.TestCase):
 
     def test_h200_promoted_plan_and_validation_require_matching_compilation(self):
         confirmed = self.calibrate(gpu="NVIDIA H200")
+        identity = {"pack": "a", "geo": "b", "loss_version": LOSS_VERSION}
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(sweep, "identify", return_value={"pack": "a", "geo": "b"}),
+            patch.object(sweep, "identify", return_value=identity),
             patch.object(hf, "Corpus"),
         ):
             pack = Path(tmp)
             geo = pack / "geometry"
             geo.mkdir()
-            manifest = {"selection": {}, "splits": {"train": {"tokens": 512}}}
+            manifest = {
+                "cs219_states": CS219_STATES,
+                "selection": {},
+                "splits": {"train": {"tokens": 512}},
+            }
             for folder in (pack, geo):
                 sweep.write(folder / "manifest.json", {})
-            plan = hf.promote(
-                pack, geo, pack, {"pack": "a", "geo": "b"}, manifest, {}, np.array([512]), confirmed
-            )
+            plan = hf.promote(pack, geo, pack, identity, manifest, {}, np.array([512]), confirmed)
+            self.assertEqual(plan["loss_version"], LOSS_VERSION)
+            self.assertEqual(manifest["selection"]["settings"]["loss_version"], LOSS_VERSION)
             self.assertEqual(plan["compile_mode"], "blocks")
             self.assertTrue(plan["compile"])
             self.assertEqual(manifest["selection"]["settings"]["compile_mode"], "blocks")
@@ -117,6 +123,118 @@ class CalibrationTest(unittest.TestCase):
             hf_compare.check_inputs(plan, mlm, joint)
         with self.assertRaisesRegex(ValueError, "production plan"):
             hf_train.check_signature(joint["signature"], "joint", plan)
+
+    def test_comparison_and_resume_require_the_calibrated_loss_version(self):
+        for version, count in ((LOSS_VERSION, 5), (PROFILE_VERSION, 7)):
+            plan = {
+                "loss_version": version,
+                "gpu": "fixture",
+                "gpus": 1,
+                "compile": False,
+                "batch": 512,
+                "rows": 100,
+                "tokens": 51_200,
+                "optimizer_updates": 100,
+                "pack": "a" * 64,
+                "geo": "b" * 64,
+            }
+            shared = {
+                "protocol": 1,
+                "split": "valid",
+                "seed": 91,
+                "masked_by_protein": [1],
+                "mask_hash": "f" * 64,
+                "points": [
+                    {
+                        "step": n,
+                        "tokens": n * 512,
+                        "proteins": n,
+                        "nll_by_protein": [2.5],
+                        "masked_nll": 2.5,
+                    }
+                    for n in hf_compare.PERCENT
+                ],
+            }
+            sig = dict(plan, preset={"layers": 16}, seed=7, pairs=256)
+            mlm = dict(shared, signature=dict(sig, arm="mlm"))
+            joint = dict(shared, signature=dict(sig, arm="joint", distance_mode="full"))
+            summary, _ = hf_compare.compare(plan, mlm, joint)
+            self.assertEqual(len(summary["joint_terms"]), count)
+            hf_train.check_signature(joint["signature"], "joint", plan)
+            joint["signature"]["loss_version"] = LOSS_VERSION if count == 7 else PROFILE_VERSION
+            with self.assertRaisesRegex(ValueError, "loss_version"):
+                hf_compare.check_inputs(plan, mlm, joint)
+            with self.assertRaisesRegex(ValueError, "production plan"):
+                hf_train.check_signature(joint["signature"], "joint", plan)
+
+    def test_preflight_reads_profiles_only_for_opted_in_packs(self):
+        for mode in ("plain", "dormant", "active"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pack = root / "pack"
+                geo = pack / "geometry"
+                geo.mkdir(parents=True)
+                source = {"seed": 7}
+                for name in ("pool", "catalog", "screen"):
+                    path = root / (name + ".json")
+                    sweep.write(path, {})
+                    source[name] = hf.sha256(path)
+                np.array([0], dtype="<i4").tofile(pack / "source_rows.bin")
+                manifest = {
+                    "selection": {"kind": "calibration", "source": source},
+                    "rows_sha256": hf.sha256(pack / "source_rows.bin"),
+                    "cs219_states": CS219_STATES,
+                    "splits": {},
+                }
+                coverage, checksums = {}, {}
+                if mode != "plain":
+                    source["profiles"] = {"revision": "fixture"}
+                    manifest["profiles"] = {**source["profiles"], "coverage": coverage}
+                if mode == "active":
+                    manifest["joint_loss_version"] = PROFILE_VERSION
+                for split in ("train", "valid", "test"):
+                    folder = pack / split
+                    folder.mkdir()
+                    manifest["splits"][split] = {"tokens": 512, "rows": 1}
+                    np.array([0, 512], dtype="<i8").tofile(folder / "offsets.bin")
+                    for track in ("aa", "cs219", "ss"):
+                        (folder / (track + ".bin")).write_bytes(bytes(512))
+                    (geo / (split + ".ptr")).write_bytes(bytes(8))
+                    (geo / (split + ".xyz")).write_bytes(bytes(512 * 3 * 2))
+                    checksums[split] = [hf.sha256(geo / f"{split}.{ext}") for ext in ("ptr", "xyz")]
+                    # The dormant case deliberately has metadata but no payloads.
+                    if mode == "active":
+                        coverage[split] = {}
+                        for name in PROFILE_NAMES:
+                            coverage[split][name] = {"stored": 512, "eligible": 512}
+                            stem = folder / (name + "_profile")
+                            stem.with_suffix(".ptr").write_bytes(bytes(8))
+                            np.full(512, 2, dtype="<i4").tofile(stem.with_suffix(".i32"))
+                            stem.with_suffix(".u8").write_bytes((b"\xff" + bytes(19)) * 512)
+                sweep.write(pack / "manifest.json", manifest)
+                digest = hf.sha256(pack / "manifest.json")
+                sweep.write(geo / "manifest.json", {"pack_sha256": digest, "sha256": checksums})
+                inventory = {
+                    str(p.relative_to(root)): {"bytes": p.stat().st_size, "sha256": hf.sha256(p)}
+                    for p in root.rglob("*")
+                    if p.is_file()
+                }
+                sweep.write(root / "inventory.json", inventory)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(hf_train.verify_pack(root), pack)
+                identity = sweep.identify(pack, geo)
+                version = PROFILE_VERSION if mode == "active" else LOSS_VERSION
+                self.assertEqual(identity["loss_version"], version)
+                m, geom, lengths = hf.preflight(pack, geo, identity)
+                confirmed = self.calibrate()
+                plan = hf.promote(pack, geo, root, identity, m, geom, lengths, confirmed)
+                self.assertEqual(plan["loss_version"], version)
+                frozen = sweep.read(pack / "manifest.json")
+                self.assertEqual(hf.pack_loss_version(frozen), version)
+                if mode == "active":
+                    # Previously promoted v10 manifests predate the opt-in key.
+                    del frozen["joint_loss_version"]
+                    self.assertEqual(hf.pack_loss_version(frozen), PROFILE_VERSION)
 
     def test_h200_image_and_price_guard(self):
         with (

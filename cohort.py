@@ -13,7 +13,10 @@ from pathlib import Path
 import numpy as np
 from budget import steady_rate
 from fetch import sha256
-from protocol import BUCKETS, CS219_STATES, compile_mode, pack_loss_version, residue_histogram
+from protocol import (
+    BUCKETS, CS219_STATES, LOSS_VERSION, PROFILE_VERSION, compile_mode,
+    pack_loss_version, residue_histogram,
+)
 from sweep import NEAR_PEAK, confirmed, write_table
 import profiles
 
@@ -26,7 +29,11 @@ def measured_budget(calibration, source, hours, efficiency, active_hours, loss_v
         record = json.loads((folder / "calibration.json").read_text())
         if record["arm"] != arm or record["tiny"] or record["device"] != "cuda":
             raise ValueError("expected completed GPU calibration for each production-size arm")
-        if record["cohort_source"] != source:
+        calibrated_source = dict(record["cohort_source"])
+        if record["loss_version"] == LOSS_VERSION:
+            # A reused calibration pack may have dormant companion tracks.
+            calibrated_source.pop("profiles", None)
+        if calibrated_source != source:
             raise ValueError(
                 "calibration used a different candidate pool, holdout screen or sampling seed"
             )
@@ -226,11 +233,13 @@ def materialize(pool, out, indices, info, profile_root=None):
     )
     if "cs219_states" in parent:
         report.update(dataset=parent["dataset"], cs219_states=parent["cs219_states"])
+        report["joint_loss_version"] = PROFILE_VERSION if profile_root is not None else LOSS_VERSION
         report["train_aa_cs219_counts"] = aa_cs_counts.tolist()
     if profile_root is not None:
         report["profiles"] = profiles.attach(
             profile_root, pool, out, selected, info["source"]["profiles"]
         )
+    pack_loss_version(report)  # Reject a conflicting calibration before publishing the pack.
     (out / "manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True))
     if "cs219_states" in parent:
         index_coordinates(out)
@@ -248,7 +257,7 @@ def main():
     p.add_argument(
         "--profiles",
         type=Path,
-        help="pinned companion directory with build/manifest.json and data/",
+        help="opt in to seven losses with this pinned companion directory (default: five losses)",
     )
     p.add_argument("--hours-per-arm", type=float, default=400)
     p.add_argument(
@@ -299,12 +308,12 @@ def main():
     order = np.flatnonzero(allowed).astype(np.int32)
     np.random.default_rng(a.seed).shuffle(order)
     parent = json.loads((a.pool / "manifest.json").read_text())
+    loss_version = pack_loss_version(parent)
     if a.profiles:
         if "profile_key_sha256" not in parent or "cs219_states" not in parent:
             raise ValueError("rebuild the base pool with uniref.py before attaching profiles")
         _, source["profiles"] = profiles.inventory(a.profiles)
-        parent["profiles"] = source["profiles"]
-    loss_version = pack_loss_version(parent)
+        loss_version = PROFILE_VERSION
     if loss_version < 4:
         cap = 15_000_000 - sum(parent["splits"][s]["rows"] for s in ("valid", "test"))
         order = order[:cap]

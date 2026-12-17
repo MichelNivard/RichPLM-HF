@@ -12,7 +12,6 @@ from protocol import (
     CS219_STATES,
     LENGTH_GROUP,
     PROFILE_NAMES,
-    PROFILE_VERSION,
     pack_loss_version,
 )
 
@@ -93,8 +92,8 @@ class Corpus:
             yield rows_at(k)
 
     def profile_targets(self, rows, width, device):
-        """Read only the two side tracks needed by a profile-supervised forward."""
-        if self.loss_version != PROFILE_VERSION or self.profile_info is None:
+        """Read on explicit request, including evaluation of older profile checkpoints."""
+        if self.profile_info is None:
             raise ValueError("pack does not contain profiles")
         pos = np.arange(width)
         valid = pos < self.length[rows, None]

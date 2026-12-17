@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from protocol import PROFILE_VERSION
+from protocol import CURRENT_VERSIONS, PROFILE_VERSION
 
 # validation.py imports torch. Mirror its protocol 1 schedule without loading the model.
 PERCENT = (0, 1, 2, *range(5, 101, 5))
@@ -42,12 +42,12 @@ def check_inputs(plan, mlm, joint):
     ):
         raise ValueError("invalid plan size")
     if (
-        plan["loss_version"] != PROFILE_VERSION
+        plan["loss_version"] not in CURRENT_VERSIONS
         or plan["gpus"] != 1
         or type(plan["compile"]) is not bool
         or plan.get("compile_mode") != ("blocks" if plan["compile"] else None)
     ):
-        raise ValueError("expected a single-GPU eager or block-compiled profile plan")
+        raise ValueError("expected a supported single-GPU eager or block-compiled training plan")
     signatures = []
     for arm, curve in (("mlm", mlm), ("joint", joint)):
         sig = curve["signature"].copy()
@@ -139,8 +139,13 @@ def compare(plan, mlm, joint):
                 "ci_high": float(high),
             }
         )
+    terms = ["mlm", "3di", "cs219"]
+    if signature["loss_version"] == PROFILE_VERSION:
+        terms += ["aa_profile", "three_di_profile"]
+    terms += ["distance_global", "distance_long"]
     summary = {
         "signature": signature,
+        "joint_terms": terms,
         "validation": {
             "protocol": mlm["protocol"],
             "split": mlm["split"],
@@ -158,7 +163,7 @@ def compare(plan, mlm, joint):
             "interval": "pointwise 95% percentile",
             "conditional_on_training_seed": True,
         },
-        "interpretation": "A negative difference favours the joint recipe. This comparison cannot isolate either profile head.",
+        "interpretation": "A negative difference favours the joint recipe. The comparison measures the combined effect of its auxiliary losses.",
     }
     return summary, rows
 

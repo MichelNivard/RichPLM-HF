@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from fetch import sha256
-from protocol import PROFILE_VERSION, is_h200
+from protocol import CURRENT_VERSIONS, is_h200, pack_loss_version
 
 HERE = Path(__file__).resolve().parent
 ARMS = ("mlm", "joint")
@@ -37,8 +37,9 @@ def verify_pack(root):
             raise ValueError(f"Corrupt pack file {name}")
     pack = root / "pack"
     m = read(pack / "manifest.json")
-    if m["splits"]["train"]["rows"] <= 0 or not m.get("profiles"):
-        raise ValueError("Expected a nonempty training pack with both profiles")
+    version = pack_loss_version(m)
+    if m["splits"]["train"]["rows"] <= 0 or version not in CURRENT_VERSIONS:
+        raise ValueError("Expected a nonempty UniRef30 pack with a supported loss protocol")
     src = m["selection"]["source"]
     for file in ("pool", "screen", "catalog"):
         if sha256(root / (file + ".json")) != src[file]:
@@ -97,7 +98,7 @@ def checkpoint(repo, folder):
 def check_signature(sig, arm, plan):
     if (
         sig["arm"] != arm
-        or sig["loss_version"] != PROFILE_VERSION
+        or sig["loss_version"] not in CURRENT_VERSIONS
         or sig["seed"] != 7
         or sig.get("compile", False) != plan["compile"]
         or sig.get("compile_mode") != plan.get("compile_mode")
@@ -125,6 +126,8 @@ def confirm_final(folder, plan):
         raise ValueError("Checkpoint stops short of one exact pass")
     check_signature(ck["signature"], folder.name, plan)
     curve = read(folder / "validation_curve.json")
+    if curve["signature"] != ck["signature"]:
+        raise ValueError("Validation history does not match the final checkpoint")
     if len(curve["points"]) != 23 or curve["points"][-1]["tokens"] != tokens:
         raise ValueError("Incomplete validation history")
     print(
@@ -395,12 +398,15 @@ def main():
         ):
             shutil.copy2(runs / dest, pack / src)
     plan = read(runs / "plan.json")
-    settings = read(pack / "manifest.json")["selection"]["settings"]
+    manifest = read(pack / "manifest.json")
+    settings = manifest["selection"]["settings"]
     gpu = torch.cuda.get_device_name(0)
     compiled = is_h200(gpu)
     keys = ("gpu", "gpus", "batch", "compile", "loss_version")
     if (
-        plan["gpu"] != gpu
+        plan["loss_version"] not in CURRENT_VERSIONS
+        or plan["loss_version"] != pack_loss_version(manifest)
+        or plan["gpu"] != gpu
         or plan["compile"] != compiled
         or plan.get("compile_mode") != ("blocks" if compiled else None)
         or settings.get("compile_mode") != plan.get("compile_mode")
@@ -409,6 +415,7 @@ def main():
         or plan["geo"] != sha256(pack / "geometry/manifest.json")
     ):
         raise ValueError("Production environment differs from calibration")
+    print("Production loss version", plan["loss_version"], flush=True)
     if a.calibration_only:
         return
     estimates = remaining(runs, plan)

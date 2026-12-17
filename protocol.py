@@ -34,12 +34,26 @@ def compile_mode(gpu: str, compiled: bool) -> str:
 
 
 def pack_loss_version(manifest):
-    """Earlier ProstT5 packs have no evolutionary track."""
+    """Choose five losses unless preparation or a frozen plan selected seven."""
     if "cs219_states" not in manifest:
+        # Early ProstT5 packs have no evolutionary track.
         return 3
     if manifest["cs219_states"] != CS219_STATES:
         raise ValueError("unexpected CS219 alphabet")
-    return PROFILE_VERSION if "profiles" in manifest else LOSS_VERSION
+    selection = manifest.get("selection", {})
+    frozen = selection.get("settings", {}).get("loss_version")
+    # Older packs can contain PSSMs even when we want a fresh five-loss run.
+    # Honour an existing production recipe without inferring one from files.
+    version = manifest.get("joint_loss_version", LOSS_VERSION)
+    if selection.get("kind") == "production" and frozen in CURRENT_VERSIONS:
+        if "joint_loss_version" in manifest and frozen != version:
+            raise ValueError("joint loss version conflicts with the frozen plan")
+        version = frozen
+    if version not in CURRENT_VERSIONS:
+        raise ValueError("unsupported joint loss version")
+    if version == PROFILE_VERSION and not manifest.get("profiles"):
+        raise ValueError("seven losses require the AA and 3Di profiles")
+    return version
 
 
 def residue_histogram(aa, labels, states=20):

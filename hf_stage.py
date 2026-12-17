@@ -89,6 +89,7 @@ def submit(
     pack_rev=None,
     resume_rev=None,
     gpu_flavor="rtx-pro-6000",
+    profiles=False,
 ):
     api = HfApi()
     ns = repo.split("/")[0]
@@ -120,9 +121,13 @@ def submit(
         TIME_LIMIT_MIN=str(minutes),
     )
     if gpu:
+        if profiles:
+            raise ValueError("GPU runs inherit profile settings from the prepared pack")
         if not pack_rev:
             raise ValueError("Provide the prepared data revision")
         env.update(PACK_REV=pack_rev, RESUME_REV=resume_rev or "")
+    else:
+        env["RICHPLM_PROFILES"] = "1" if profiles else "0"
     image = (
         "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime"
         if gpu

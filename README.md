@@ -1,21 +1,22 @@
 # RichPLM-HF
 
-Train two **114M-parameter protein language models** on the same one million UniRef30 representatives. The control learns masked amino-acid prediction. The joint model learns that task alongside sequence profiles, structure profiles, local structural tokens and distances. The encoder receives only corrupted amino acids and a padding mask. Inference needs only the amino-acid sequence.
+Train two **114M-parameter protein language models** on the same one million UniRef30 representatives. The control learns masked amino-acid prediction. **The default joint model (v9) averages five losses** for masked amino acids, observed 3Di, CS219, global log distance and long-range log distance. The encoder receives only corrupted amino acids and a padding mask. Inference needs only the amino-acid sequence.
 
-This repository runs independently on Hugging Face Jobs or a single Linux GPU machine. The profile-supervised training protocol is v10. A separate [5M H200 comparison](#h200-precision-comparison-at-5m) measures masked language modelling (MLM) with compiled BF16 and Transformer Engine FP8. Data, credentials and model weights stay outside Git.
+This repository runs independently on Hugging Face Jobs or a single Linux GPU machine. The base dataset supplies all five targets, including the discrete evolutionary states in CS219. The default workflow skips the companion PSSM download and join. [Opt into v10 during CPU preparation](#optional-seven-loss-training) to add two profile losses. A separate [5M H200 comparison](#h200-precision-comparison-at-5m) measures masked language modelling (MLM) with compiled BF16 and Transformer Engine FP8. Data, credentials and model weights stay outside Git.
 
 **On H200, start with compiled BF16 and calibrate at 147,456 padded tokens per GPU.** FP8 processed 16.1% more residues per second in the matched MLM runs. Compiled BF16 finished with lower validation loss. Joint training needs its own memory and throughput measurements.
 
 ## What the comparison measures
 
-| Training arm | Losses |
-| --- | --- |
-| `mlm` | Cross-entropy on the 15% of residues selected for corruption |
-| `joint` | MLM, observed 3Di, CS219, amino-acid profile KL, 3Di profile KL, global log distance and long-range log distance. Each term has coefficient 1/7. |
+| Training arm | Active losses | Weight per term |
+| --- | --- | ---: |
+| `mlm` baseline | Cross-entropy on the 15% of residues selected for corruption | 1 |
+| `joint` by default (v9) | MLM, observed 3Di, CS219, global log distance and long-range log distance | 1/5 |
+| `joint` with profiles (v10) | The five v9 terms plus AA profile KL and 3Di profile KL | 1/7 |
 
 Both arms start from seed 7 with identical weights, 16 layers, width 768 and 12 heads. They see the same crops, length buckets, corruption masks and optimizer updates. Each makes one pass over 1,000,000 **training** proteins. Separate validation and test splits come from the full pinned snapshot. The optimizer is fused AdamW with a peak learning rate of 0.0003, 3% warmup and cosine decay measured in actual residues.
 
-Both profile heads supervise all supported positions, including visible and conserved positions. At depth n ≥ 2 the weight is (n − 1)/(n + 3). Each alphabet uses its own per-residue depth. Unsupported sites get zero weight. The geometry head scores all confident pairs in each crop and uses one symmetric prediction map for both distance terms. Both minimize squared differences of log(1 + distance in Å). Both endpoints require pLDDT ≥ 70. Long-range pairs have separation ≥ 24. The global target caps at 64 Å. The long-range target and both predictions are uncapped.
+The 3Di and CS219 classifiers predict all defined states, including at visible amino acids. The geometry head scores all confident pairs in each crop and uses one symmetric prediction map for both distance terms. Both minimize squared differences of log(1 + distance in Å). Both endpoints require pLDDT ≥ 70. Long-range pairs have separation ≥ 24. The global target caps at 64 Å. The long-range target and both predictions are uncapped.
 
 The linear distance loss is absent from both joint protocols. In the [A100 ablation at 5M proteins](https://huggingface.co/MichelNivard/RichPLM-Pilot-5M-PSSM-no-linear/blob/main/comparison/comparison.json), removing that term reduced masked validation loss from 2.59800 to 2.52720 with both profiles, and from 2.60758 to 2.52567 without profiles. The seven-term model scored 0.00153 nats above the five-term model (paired 95% interval −0.00083 to +0.00398). The incremental benefit of profiles remains uncertain. The A100 runs used 32,768 padded tokens and 33,706 updates, so compare objectives within that experiment.
 
@@ -27,7 +28,7 @@ Within each of the six length buckets the trainer groups full batches into 16-re
 
 A replay of the five-million-protein pilot at 98,304 tokens reduced padding from 16.10% to 3.65%. It still made 11,222 updates. The earlier 32,768-token experiment made 33,706 updates. Changing batch size changes the optimization schedule in steps, even when residue exposure matches. In a short A100 benchmark of the earlier joint model, eager training processed about 94.7k, 98.1k and 100.2k residues/s at 32k, 65k and 98k tokens. Compiling the encoder reduced throughput in those trials.
 
-The trainer derives the actual sample size from a verified prepared pack. The CPU launcher below still builds the pinned one-million-protein pilot. A full-corpus run requires a complete base snapshot, a correspondingly sized prepared pack and a separate time and storage budget. Profile-free packs select five terms (v9) and omit the two profile heads. Use a fresh run directory and recalibrate existing input packs. Old checkpoints remain loadable for inference with `model.load_checkpoint_model`. Resume a historical training run with its original source and data.
+The trainer derives the actual sample size from a verified prepared pack. The CPU launcher below still builds the pinned one-million-protein pilot. A full-corpus run requires a complete base snapshot, a correspondingly sized prepared pack and a separate time and storage budget. Fresh packs record `joint_loss_version`. An older calibration pack without this field defaults to v9 even if profile files are present. A frozen v10 production plan stays v10. To change objectives, use a fresh output repository or experiment directory, prepare the chosen pack and recalibrate. Old checkpoints remain loadable for inference with `model.load_checkpoint_model`. Resume a historical training run with its original source and data.
 
 ## Run on Hugging Face Jobs
 
@@ -54,13 +55,26 @@ The exclusion catalog is prepared locally. Its FASTA must have the expected SHA-
 Set a new output name under your personal account. A dry run checks the launch arguments. Adding `--execute` creates the private output repository and submits a billable job.
 
 ```bash
-export OUT="YOUR_HF_USERNAME/RichPLM-Pilot-1M-v10"
+export OUT="YOUR_HF_USERNAME/RichPLM-Pilot-1M-v9"
 python launch.py cpu --repo "$OUT" --mmseqs work/mmseqs/bin/mmseqs
 python launch.py cpu --repo "$OUT" --mmseqs work/mmseqs/bin/mmseqs --execute
 python launch.py status --repo "$OUT"
 ```
 
-Wait for CPU completion. This stage checks free space, downloads about 57.6 GB of verified shards, prepares candidates, removes benchmark hits and joins the profiles once. The prepared pack and its file checksums are committed together. CPU timeout is at most 115 minutes.
+Wait for CPU completion. This stage checks free space, downloads about 49.5 GB of verified base shards, prepares candidates and removes benchmark hits. The prepared pack and its file checksums are committed together. CPU timeout is at most 115 minutes. For the default five losses, continue to step 2.
+
+#### Optional seven-loss training
+
+For v10, replace the step 1 commands above with these commands in a fresh repository. The `--profiles` flag takes no argument and applies only to CPU preparation. Both the dry run and submission should include it. GPU calibration and training follow the prepared pack.
+
+```bash
+export OUT="YOUR_HF_USERNAME/RichPLM-Pilot-1M-v10"
+python launch.py cpu --repo "$OUT" --mmseqs work/mmseqs/bin/mmseqs --profiles
+python launch.py cpu --repo "$OUT" --mmseqs work/mmseqs/bin/mmseqs --profiles --execute
+python launch.py status --repo "$OUT"
+```
+
+This option downloads the pinned companion shards and joins both profiles on CPU. Both profile heads supervise all supported positions, including visible and conserved positions. At depth n ≥ 2 the weight is (n − 1)/(n + 3). Each alphabet uses its own per-residue depth. Unsupported sites get zero weight.
 
 ### 2. Calibrate and train on one GPU
 
@@ -80,7 +94,7 @@ The H200 job uses the NVIDIA PyTorch 25.06 container. The attention audit in `ru
 
 ### 3. Read results or resume
 
-In your private Hub model repository, open `runs/curves.svg`, `runs/curves.csv` and `runs/comparison.json`. The curves compare held-out masked negative log likelihood in nats at 23 matched exposures. A negative **joint minus MLM** difference favours joint training. The 95% intervals use 2,000 paired bootstrap samples of validation proteins and are conditional on this training seed. A single pass tests the combined recipe. Isolating the effect of the profiles would require a third arm.
+In your private Hub model repository, open `runs/curves.svg`, `runs/curves.csv` and `runs/comparison.json`. The curves compare held-out masked negative log likelihood in nats at 23 matched exposures. A negative **joint minus MLM** difference favours joint training. The 95% intervals use 2,000 paired bootstrap samples of validation proteins and are conditional on this training seed. A single pair tests the combined recipe. To measure the incremental effect of the profiles, compare matched v9 and v10 joint runs.
 
 Final weights are in `runs/mlm/final.pt` and `runs/joint/final.pt`. Each `latest.pt` also carries optimizer state, random generators and the training cursor. Local checkpoints are saved every 500 steps. Uploads run approximately every 20 minutes and at the end of each arm. If interrupted after the plan has been recorded, use the same checkout, job hardware, budget and output repository.
 
@@ -92,7 +106,7 @@ The launcher verifies the original pack revision, core code hashes, PyTorch vers
 
 ## Reuse a screened pack on a different machine
 
-For another local run on the **same million proteins**, download only the frozen pack from the private output repository. Use the commit printed as `PREPARED_REVISION` by the CPU job. This skips all source downloads, screening and profile joins. Pick a fresh directory for a fresh pair.
+For another local run on the **same million proteins**, download only the frozen pack from the private output repository. Use the commit printed as `PREPARED_REVISION` by the CPU job. This reuses the prepared targets and screen. Pick a fresh directory for a fresh pair and verify the reported `loss_version` before interpreting results.
 
 ```bash
 export PACK_REV="YOUR_CPU_OUTPUT_COMMIT"
@@ -116,6 +130,8 @@ python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/
 CUDA_VISIBLE_DEVICES=0 python hf_train.py work/experiment --minutes 478
 python hf_compare.py work/experiment/runs
 ```
+
+To select v10 locally, replace the preparation command above with `python hf_prepare.py work/experiment-v10 work/catalog --threads 14 --profiles` and use `work/experiment-v10` for training and comparison. Leave the training flags unchanged.
 
 Preparation checks for 110 GB free. If you split CPU and GPU machines, transfer the entire `work/experiment/prepared/` directory and install the Python dependencies on the GPU machine. Use `--calibration-only` on the first invocation of `hf_train.py` to stop at the measured plan. Reuse the same directory to continue. Set your provider's own billing limit on other cloud machines.
 
@@ -234,9 +250,9 @@ This local diagnostic uses a constant learning rate and reports training losses 
 ## Data provenance and exclusions
 
 * [Base snapshot](https://huggingface.co/datasets/MichelNivard/uniref30-afdb-3di-cs219-ca/tree/c64a42115b909f2b8b100c0d8c72cdf97f54c886) has 13,907,411 published representatives in 157 verified shards. It is an intermediate snapshot of the larger collection.
-* [Profile snapshot](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles/tree/326c164a49decc17f99bcb5216ef34fddfd4e5f1) has 248 verified shards. The loader reads the 52 containing sites with at least two contributors. It checks the UniRef30 ID, representative accession, full length and sequence digest before applying a shared crop of at most 512 residues.
+* **Optional v10 only.** The [profile snapshot](https://huggingface.co/datasets/MichelNivard/uniref30-evolutionary-profiles/tree/326c164a49decc17f99bcb5216ef34fddfd4e5f1) has 248 verified shards. The loader reads the 52 containing sites with at least two contributors. It checks the UniRef30 ID, representative accession, full length and sequence digest before applying a shared crop of at most 512 residues.
 * The first 64 bits of the sequence digest modulo 10,000 assign buckets 0 and 1 to validation and test. An independent 11% hash filter samples training candidates across all shards. The pool removes noncanonical sequences, chains shorter than 30 and duplicate full chains. The final seeded sample is drawn after screening.
-* The screen checks exact sequences and MMseqs2 hits with ≥30% identity and ≥80% coverage of both full chains against ProteinGym, CLEAN, DeepLoc and TAPE test chains. Short shared domains can remain. The internal splits can share homologues. Contributors to precomputed profiles cannot be screened individually.
+* The screen checks exact sequences and MMseqs2 hits with ≥30% identity and ≥80% coverage of both full chains against ProteinGym, CLEAN, DeepLoc and TAPE test chains. Short shared domains can remain. The internal splits can share homologues. For v10, contributors to precomputed profiles cannot be screened individually.
 * The holdout manifest is specific to exclusions. If preparing external evaluation tables with `benchmarks.py`, verify the identical holdout FASTA and shared source checksums. The scoring manifest includes additional files. Frozen contact probes in `evaluate.py` and external scoring are outside the two-arm training job.
 
 ## Checks
@@ -244,7 +260,8 @@ This local diagnostic uses a constant learning rate and reports training losses 
 ```bash
 # With torch and pyarrow installed, this uses synthetic data and CPU only.
 OMP_NUM_THREADS=2 python -m unittest discover -v
+# Optional v10 profile checks
 OMP_NUM_THREADS=2 python smoke_profiles.py
 ```
 
-This checks profile matching, crops, missing labels, loss normalization, checkpoint recovery and evaluation. Its throughput trials are simulated. Real rates are stored in `runs/calibrate/trials.json` and `runs/plan.json` on the training machine.
+The additional v10 smoke test checks profile matching, crops, missing labels, loss normalization, checkpoint recovery and evaluation. Its throughput trials are simulated. Real rates are stored in `runs/calibrate/trials.json` and `runs/plan.json` on the training machine.

@@ -10,6 +10,7 @@ import sys
 import time
 
 from fetch import sha256
+from protocol import LOSS_VERSION, PROFILE_VERSION, pack_loss_version
 
 PROFILE_REVISION = "326c164a49decc17f99bcb5216ef34fddfd4e5f1"
 HOLDOUT = "2644c26acfb6331372629c93fcb239ec76300bc54776dacbf36a427ef4b6ac02"
@@ -64,14 +65,17 @@ def main():
     parser.add_argument("catalog", type=Path)
     parser.add_argument("--repo")
     parser.add_argument("--threads", type=int, default=14)
+    parser.add_argument(
+        "--profiles",
+        action="store_true",
+        help="Download and attach the AA and 3Di profile tracks for seven-loss joint training.",
+    )
     a = parser.parse_args()
     w = a.work.resolve()
     w.mkdir(parents=True, exist_ok=True)
     print("Available disk bytes", shutil.disk_usage(w).free, flush=True)
     if shutil.disk_usage(w).free < 110_000_000_000:
-        raise ValueError(
-            "Insufficient working disk for both datasets, scratch files and the pack"
-        )
+        raise ValueError("Insufficient working disk for inputs, scratch files and the pack")
     if sha256(a.catalog / "holdout.fasta") != HOLDOUT:
         raise ValueError("Holdout set does not match the reviewed four-panel screen")
     print(
@@ -81,11 +85,13 @@ def main():
     )
     dest = w / "prepared"
     pack = dest / "pack"
+    profile_args = ("--profiles", w / "profiles") if a.profiles else ()
     with futures.ThreadPoolExecutor(max_workers=1) as work:
-        downloading = work.submit(get_profiles, w / "profiles")
+        downloading = work.submit(get_profiles, w / "profiles") if a.profiles else None
         run("hf_pool.py", w / "base", w / "pool")
         run("screen.py", w / "pool", a.catalog, w / "screen", "--threads", a.threads)
-        downloading.result()
+        if downloading is not None:
+            downloading.result()
     run(
         "cohort.py",
         w / "pool",
@@ -93,17 +99,19 @@ def main():
         pack,
         "--calibration-size",
         N,
-        "--profiles",
-        w / "profiles",
+        *profile_args,
         "--seed",
         7,
     )
     manifest = json.loads((pack / "manifest.json").read_text())
     train = manifest["splits"]["train"]
-    if train["rows"] != N or not manifest.get("profiles"):
-        raise ValueError(
-            "The cohort must contain exactly 1M training rows and both profile tracks"
-        )
+    expected = PROFILE_VERSION if a.profiles else LOSS_VERSION
+    if (
+        train["rows"] != N
+        or pack_loss_version(manifest) != expected
+        or bool(manifest.get("profiles")) != a.profiles
+    ):
+        raise ValueError(f"Expected exactly 1M training rows with the v{expected} joint protocol")
     for p, name in [
         (w / "pool", "pool"),
         (w / "screen", "screen"),

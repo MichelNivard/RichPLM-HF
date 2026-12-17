@@ -1,4 +1,4 @@
-"""Calibrate one GPU and promote a profile-supervised calibration pack in place.
+"""Calibrate one GPU and promote a five- or seven-loss training pack in place.
 
 Usage: python hf_calibrate.py /work/pack /work/runs
 Run once on a fresh local copy. The last output, runs/plan.json, signals success.
@@ -21,12 +21,14 @@ from batches import Corpus
 from cohort import updates
 from fetch import sha256
 from protocol import (
+    CURRENT_VERSIONS,
     DEFAULT_PADDED_TOKENS,
     H200_PADDED_TOKENS,
     PRIMARY,
     PROFILE_NAMES,
     PROFILE_VERSION,
     is_h200,
+    pack_loss_version,
 )
 from train import stress_rows
 
@@ -43,15 +45,18 @@ def batch_grid(gpu):
 def preflight(pack, geo, identity, *, gpu_name=""):
     manifest = sweep.read(pack / "manifest.json")
     train = manifest["splits"]["train"]
-    if identity["loss_version"] != PROFILE_VERSION or train["rows"] <= 0:
-        raise ValueError(f"expected a v{PROFILE_VERSION} pack with training rows")
+    version = pack_loss_version(manifest)
+    if version not in CURRENT_VERSIONS or version != identity["loss_version"] or train["rows"] <= 0:
+        raise ValueError("expected a nonempty pack matching the current calibration protocol")
     source = identity["cohort_source"]
-    if (
-        source["seed"] != 7
-        or not source["profiles"]
+    if source["seed"] != 7:
+        raise ValueError("unexpected training seed")
+    if version == PROFILE_VERSION and (
+        not source.get("profiles")
+        or not manifest.get("profiles")
         or any(manifest["profiles"].get(k) != v for k, v in source["profiles"].items())
     ):
-        raise ValueError("inconsistent profile source or unexpected training seed")
+        raise ValueError("missing or inconsistent profile source")
     rows = pack / "source_rows.bin"
     if rows.stat().st_size != train["rows"] * 4 or sha256(rows) != manifest["rows_sha256"]:
         raise ValueError("changed training rows")
@@ -74,9 +79,12 @@ def preflight(pack, geo, identity, *, gpu_name=""):
             raise ValueError(f"inconsistent {split} tracks")
         if geom["sha256"][split] != [sha256(geo / f"{split}.{ext}") for ext in ("ptr", "xyz")]:
             raise ValueError(f"changed {split} geometry")
-        # Corpus checks both sparse payload sizes lazily on the first lookup.
-        data.profile_targets(np.array([0]), 1, "cpu")
-    if any(data.profile_info[name]["eligible"] <= 0 for name in PROFILE_NAMES):
+        if version == PROFILE_VERSION:
+            # Corpus checks both sparse payload sizes lazily on the first lookup.
+            data.profile_targets(np.array([0]), 1, "cpu")
+    if version == PROFILE_VERSION and any(
+        data.profile_info[name]["eligible"] <= 0 for name in PROFILE_NAMES
+    ):
         raise ValueError("training split lacks usable profile labels")
     stress_rows(data, max(batch_grid(gpu_name)))
     return manifest, geom, data.length
@@ -142,6 +150,9 @@ def calibrate(pack, geo, dest, identity, *, gpu_name="", deadline=None):
 
 
 def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
+    version = pack_loss_version(manifest)
+    if version not in CURRENT_VERSIONS or version != identity["loss_version"]:
+        raise ValueError("loss protocol differs from calibration")
     batch = confirmed["joint"]["batch"]
     gpu = confirmed["joint"]["gpu"]
     compiled = is_h200(gpu)
@@ -156,7 +167,7 @@ def promote(pack, geo, runs, identity, manifest, geom, lengths, confirmed):
     settings = {
         "pack": identity["pack"],
         "geo": identity["geo"],
-        "loss_version": PROFILE_VERSION,
+        "loss_version": version,
         "gpu": gpu,
         "gpus": 1,
         "compile": compiled,
