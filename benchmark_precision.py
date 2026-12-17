@@ -10,17 +10,32 @@ from pathlib import Path
 import torch
 
 from batches import Corpus
-from fp8_model import MLMView, fp8_view
 from model import Preset, ProteinTransformer
 from objectives import step_loss
 from protocol import DEFAULT_PADDED_TOKENS
+from speed import make_view, precision
+
+VARIANTS = (
+    "native",
+    "bf16",
+    "fp8",
+    "te_fused_bf16",
+    "te_fused",
+    "te_flash_bf16",
+    "te_flash",
+    "te_fast_bf16",
+    "te_fast",
+    "te_slim_bf16",
+    "te_slim",
+)
 
 
 def benchmark(args):
     device = torch.device("cuda")
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise ValueError("A BF16-capable GPU is required")
-    if args.precision == "fp8" and torch.cuda.get_device_capability() < (8, 9):
+    kind = "torchao" if args.precision == "fp8" else args.precision
+    if precision(kind) == "fp8" and torch.cuda.get_device_capability() < (8, 9):
         raise ValueError("Select a GPU with native FP8")
     data = Corpus(args.pack, "train")
     n = args.warmup + args.steps
@@ -35,15 +50,13 @@ def benchmark(args):
     torch.manual_seed(7)
     torch.set_float32_matmul_precision("high")
     base = ProteinTransformer(Preset(), profiles=True).to(device).train()
-    if args.precision == "fp8":
-        model = fp8_view(base)
-    elif args.precision == "bf16":
-        model = MLMView(base, lambda linear: linear)
-    else:
-        model = base
+    model, ctx = make_view(base, kind)
     if args.compile:
-        model = torch.compile(model, dynamic=True)
-    opt = torch.optim.AdamW(base.parameters(), lr=3e-4, fused=True, weight_decay=0.01)
+        for block in base.encoder.layers if kind == "native" else model.layers:
+            block.compile(dynamic=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True, weight_decay=0.01)
+    torch.manual_seed(7)
+    losses = []
     torch.cuda.synchronize()
     start = time.monotonic()
     residues = padded = 0
@@ -61,32 +74,42 @@ def benchmark(args):
                 None,
             )
         opt.zero_grad(set_to_none=True)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast("cuda", dtype=torch.bfloat16), ctx():
             loss, _ = step_loss(model, batch, "mlm", 7, step, 256)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(base.parameters(), 1.0, error_if_nonfinite=True)
+        if step == 0 and kind.startswith("te_"):
+            from te_bench import fp8_count
+
+            expected = 4 * len(model.layers) if precision(kind) == "fp8" else 0
+            if fp8_count(model) != expected:
+                raise RuntimeError(f"Expected {expected} active TE FP8 projections")
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         opt.step()
+        losses.append(loss.detach())
         if step >= args.warmup:
             residues += int(data.length[rows].sum())
             padded += batch[0].numel()
     torch.cuda.synchronize()
     elapsed = time.monotonic() - mark
-    return dict(
-        gpu=torch.cuda.get_device_name(0),
-        torch=str(torch.__version__),
-        precision=args.precision,
-        compiled=args.compile,
-        padded_tokens=args.padded_tokens,
-        batch_hash=digest.hexdigest(),
-        warmup=args.warmup,
-        warmup_seconds=mark - start,
-        steps=args.steps,
-        seconds=elapsed,
-        residues=residues,
-        padded=padded,
-        residues_s=residues / elapsed,
-        peak_GiB=torch.cuda.max_memory_allocated() / 2**30,
-    )
+    return {
+        "gpu": torch.cuda.get_device_name(0),
+        "torch": str(torch.__version__),
+        "precision": precision(kind),
+        "variant": kind,
+        "first_loss": float(losses[0]),
+        "last_loss": float(losses[-1]),
+        "compiled": args.compile,
+        "padded_tokens": args.padded_tokens,
+        "batch_hash": digest.hexdigest(),
+        "warmup": args.warmup,
+        "warmup_seconds": mark - start,
+        "steps": args.steps,
+        "seconds": elapsed,
+        "residues": residues,
+        "padded": padded,
+        "residues_s": residues / elapsed,
+        "peak_GiB": torch.cuda.max_memory_allocated() / 2**30,
+    }
 
 
 def main():
@@ -94,7 +117,7 @@ def main():
     p.add_argument("pack", type=Path)
     p.add_argument(
         "--precision",
-        choices=["native", "bf16", "fp8"],
+        choices=VARIANTS,
         required=True,
         help="native uses the stock BF16 encoder. bf16 and fp8 share the same explicit attention layout",
     )
@@ -103,6 +126,8 @@ def main():
     p.add_argument("--warmup", type=int, default=24)
     p.add_argument("--steps", type=int, default=100)
     args = p.parse_args()
+    if args.compile and args.precision.startswith("te_"):
+        p.error("The Transformer Engine trials use eager execution")
     if min(args.warmup, args.steps) <= 0 or args.padded_tokens < 512:
         p.error("Use positive step counts and a token budget of at least 512")
     print(json.dumps(benchmark(args), indent=2, allow_nan=False))

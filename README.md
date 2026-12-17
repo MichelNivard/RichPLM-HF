@@ -115,6 +115,8 @@ Preparation checks for 110 GB free. If you split CPU and GPU machines, transfer 
 
 ## H200 speed trials
 
+At 98,304 padded tokens per step, the stock BF16 encoder measured **301k real residues/s**. Compiling the explicit BF16 blocks reached **399k**, compared with **109k** for eager TorchAO FP8. In the matched Transformer Engine suite, fused blocks with BF16 residuals reached **396k** in BF16 and **448k** with FP8 projections. Their respective final masked losses were 2.65596 and 2.65860 nats. Each figure comes from one short MLM run. These measurements do not predict joint training speed or long-run convergence.
+
 The [public measurements](https://huggingface.co/MichelNivard/RichPLM-H200-speed/tree/main/speed) include two BF16 baselines. `native` uses PyTorch's encoder, while `bf16` uses the same explicit attention and projection layout as `torchao`. Compare `bf16` with `torchao` to isolate dynamic FP8 projection overhead. The Transformer Engine trials also change the implementation of the projections. `te_fused` fuses layer normalization and `te_flash` additionally packs attention within each protein.
 
 Replay requires read access to the private 1M pack pinned in `speed.py`. For measurements on your own prepared pack, use the local benchmark below. To replay on one Hugging Face H200, set a fresh output repository under your account. The first command checks the budget and builds the bundle locally. The second submits a billable job. Omit `--public` for private results.
@@ -128,6 +130,27 @@ python launch_speed.py --repo "$SPEED_OUT" --public --execute
 The default plan runs ten trials in separate processes on one GPU with a 48-minute job timeout. It starts with both BF16 baselines, then tests FP8 scaling, fusion, attention, compilation and a larger batch. It substitutes other configurations after failures. Check `runs` and `failed` in `speed/results.json` for actual coverage. To run just the three precision controls, add `--trials native,bf16,torchao`. Use `--retry` only after a failed job. The launcher limits total estimated compute under one output name to $6 including reserves.
 
 Each trial resets weights and optimizer state, trains for 24 warmup and 104 timed updates, then scores the same masked sites with the native model. Rates count real residues and include batch preparation, forward and backward passes, clipping and optimizer updates. Warmup, validation and uploads are excluded. Check `batch_hash` and `total_residues` before comparing losses. The 147,456-token test sees more examples than the 98,304-token controls. A falling finite loss over 128 updates is only an early stability check. The benchmark saves measurements and discards weights.
+
+### Compare the same Transformer Engine layers at both precisions
+
+The [matched H200 trials](https://huggingface.co/MichelNivard/RichPLM-H200-paired) switch FP8 off and on within each of five pairs. The BF16 variants check for zero active FP8 projections. The FP8 variants check for 64. Each pair uses identical batch indices and validation masks.
+
+```bash
+export PAIR_OUT="YOUR_HF_USERNAME/RichPLM-H200-paired"
+export TRIALS="te_fused_bf16,te_fused,te_fast,te_fast_bf16,te_slim_bf16,te_slim,te_flash,te_flash_bf16,te_slim_bf16_large,te_slim_large"
+python launch_speed.py --repo "$PAIR_OUT" --trials "$TRIALS" --minutes 16 --public
+python launch_speed.py --repo "$PAIR_OUT" --trials "$TRIALS" --minutes 16 --public --execute
+```
+
+| Variant | What changes |
+| --- | --- |
+| `te_fused` | Fuse the normalization with the input projection for self-attention and the feed-forward block. |
+| `te_fast` | Keep the fused layers and skip a transpose before dropout. This can change which elements the dropout mask selects. |
+| `te_slim` | Also use a BF16 residual stream. Master weights remain FP32. |
+| `te_flash` | Start from the fused layers and pack valid residues for FlashAttention, preserving protein boundaries. |
+| `te_slim_large` | Use the BF16 residual stream and increase the padded token budget to 147,456. |
+
+The `_bf16` suffix disables FP8, with the size suffix last when present. The short trials use the NVIDIA PyTorch 25.06 container. To reproduce a given job exactly, use its archived source bundle. The original 5M TorchAO launcher below uses a different software stack.
 
 ## H200 FP8 MLM pilot
 
@@ -152,9 +175,16 @@ python -m pip install --no-deps torchao==0.13.0
 export PACK=work/experiment/prepared/pack
 python benchmark_precision.py "$PACK" --precision native
 python benchmark_precision.py "$PACK" --precision bf16
+python benchmark_precision.py "$PACK" --precision bf16 --compile
 python benchmark_precision.py "$PACK" --precision fp8
 python benchmark_precision.py "$PACK" --precision fp8 --compile
+
+# In NVIDIA PyTorch 25.06 with Transformer Engine installed
+python benchmark_precision.py "$PACK" --precision te_slim_bf16
+python benchmark_precision.py "$PACK" --precision te_slim
 ```
+
+This local diagnostic uses a constant learning rate and reports training losses only. The hosted suite uses the pilot schedule, a fixed validation panel and a pinned prepared pack. Keep these two sources of measurements separate.
 
 ## Data provenance and exclusions
 

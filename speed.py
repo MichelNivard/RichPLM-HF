@@ -78,6 +78,12 @@ def split_trial(name):
     return name.removesuffix("_compiled"), name.endswith("_compiled"), budget
 
 
+def precision(kind):
+    if kind in ("native", "bf16") or kind.endswith("_bf16"):
+        return "bf16"
+    return "fp8"
+
+
 def make_view(base, kind):
     ctx = contextlib.nullcontext
     if kind.startswith("te_"):
@@ -193,7 +199,7 @@ def trial(name, root):
         opt.param_groups[0]["lr"] = lr
         opt.zero_grad(set_to_none=True)
 
-        def step():
+        def step(batch=batch, j=j):
             with torch.autocast("cuda", dtype=torch.bfloat16), ctx():
                 loss, _ = step_loss(model, batch, "mlm", 7, j, 256)
             loss.backward()
@@ -211,8 +217,9 @@ def trial(name, root):
             }
             if te:
                 stats["active_te_projections"] = fp8_count(model)
-                if stats["active_te_projections"] != 4 * len(model.layers):
-                    raise ValueError("Expected all four projections per block to use TE FP8")
+                expected = 4 * len(model.layers) if precision(kind) == "fp8" else 0
+                if stats["active_te_projections"] != expected:
+                    raise ValueError(f"Expected {expected} active TE FP8 projections")
             elif kind not in ("native", "bf16") and not stats.get(
                 "aten::_scaled_mm", 0
             ):
@@ -238,32 +245,32 @@ def trial(name, root):
     final = float(panel.score(base).sum() / panel.counts.sum())
     if not np.isfinite(losses).all() or not math.isfinite(final):
         raise ValueError("Nonfinite loss")
-    return dict(
-        name=name,
-        precision="bf16" if kind in ("native", "bf16") else "fp8",
-        compiled=compiled,
-        budget=budget,
-        mask_hash=panel.mask_hash,
-        batch_hash=digest.hexdigest(),
-        steps=len(batches),
-        warmup_steps=WARMUP,
-        warmup_seconds=mark - t0,
-        measured_seconds=elapsed,
-        total_residues=total,
-        measured_residues=seen,
-        padding_residues=padding,
-        residues_s=seen / elapsed,
-        blocks_s=blocks,
-        peak_GiB=peak,
-        start_nll=initial,
-        final_nll=final,
-        start_loss=np.mean(losses[:10]).item(),
-        end_loss=np.mean(losses[-10:]).item(),
-        max_loss=max(losses),
-        stable=bool(max(losses) < 5 and final < initial),
-        operators=stats,
-        losses=losses,
-    )
+    return {
+        "name": name,
+        "precision": precision(kind),
+        "compiled": compiled,
+        "budget": budget,
+        "mask_hash": panel.mask_hash,
+        "batch_hash": digest.hexdigest(),
+        "steps": len(batches),
+        "warmup_steps": WARMUP,
+        "warmup_seconds": mark - t0,
+        "measured_seconds": elapsed,
+        "total_residues": total,
+        "measured_residues": seen,
+        "padding_residues": padding,
+        "residues_s": seen / elapsed,
+        "blocks_s": blocks,
+        "peak_GiB": peak,
+        "start_nll": initial,
+        "final_nll": final,
+        "start_loss": np.mean(losses[:10]).item(),
+        "end_loss": np.mean(losses[-10:]).item(),
+        "max_loss": max(losses),
+        "stable": bool(max(losses) < 5 and final < initial),
+        "operators": stats,
+        "losses": losses,
+    }
 
 
 def prepare(root):
@@ -326,16 +333,16 @@ def run():
     def persist():
         store(
             dest / "results.json",
-            dict(
-                gpu=torch.cuda.get_device_name(0),
-                dataset=BASE,
-                revision=REV,
-                versions=versions,
-                code_revision=env["CODE_REV"],
-                image=env["BENCH_IMAGE"],
-                runs=successes,
-                failed=failures,
-            ),
+            {
+                "gpu": torch.cuda.get_device_name(0),
+                "dataset": BASE,
+                "revision": REV,
+                "versions": versions,
+                "code_revision": env["CODE_REV"],
+                "image": env["BENCH_IMAGE"],
+                "runs": successes,
+                "failed": failures,
+            },
         )
         upload(repo, dest, "speed", "Record measured training speed and loss traces")
 
@@ -371,12 +378,13 @@ def run():
             result = subprocess.run(
                 [sys.executable, "-u", "speed.py", "--worker", name],
                 timeout=min(560, left),
+                check=False,
             )
             error = f"exit {result.returncode}" if result.returncode else None
         except subprocess.TimeoutExpired:
             error = "timeout"
         if error or not output.is_file():
-            failures.append(dict(name=name, error=error or "missing results"))
+            failures.append({"name": name, "error": error or "missing results"})
             print("FAILED_TRIAL", name, error, flush=True)
             continue
         row = read(output)

@@ -9,7 +9,7 @@ from torch.nn import functional as F
 
 
 class _Block(nn.Module):
-    def __init__(self, layer, te, fuse, flash):
+    def __init__(self, layer, te, fuse, flash, fast=False):
         super().__init__()
         attn = layer.self_attn
         if not (layer.norm_first and attn.batch_first and attn._qkv_same_embed_dim):
@@ -23,6 +23,7 @@ class _Block(nn.Module):
         self.inner_dropout = deepcopy(layer.dropout)
         self.activation = layer.activation
         self.fused = fuse
+        self.fast = fast
 
         def project(weight, bias, norm=None):
             options = {"device": weight.device, "params_dtype": weight.dtype}
@@ -62,23 +63,29 @@ class _Block(nn.Module):
             hidden = values.new_zeros((batch * length, width))
             hidden.index_copy_(0, idx, values.reshape(-1, width))
             hidden = hidden.view(batch, length, width)
-        x = x + self.dropout1(
-            self.out(hidden).transpose(0, 1).contiguous().transpose(0, 1)
-        )
+        projected = self.out(hidden)
+        # The native layout visits dropout elements in sequence-major order.
+        # A contiguous batch-major stream keeps p fixed but can change the mask.
+        if self.fast:
+            projected = projected.contiguous()
+        else:
+            projected = projected.transpose(0, 1).contiguous().transpose(0, 1)
+        x = x + self.dropout1(projected)
         y = self.inner_dropout(self.activation(self.up(self.norm2(x))))
         return x + self.dropout2(self.down(y))
 
 
 class _View(nn.Module):
-    def __init__(self, base, te, fuse, flash):
+    def __init__(self, base, te, fuse, flash, *, fast=False, slim=False):
         super().__init__()
         self.token_emb = deepcopy(base.token_emb)
         self.pos_emb = deepcopy(base.pos_emb)
         self.norm = deepcopy(base.norm)
         self.aa = deepcopy(base.aa)
         self.packed = flash is not None
+        self.slim = slim
         self.layers = nn.ModuleList(
-            _Block(layer, te, fuse, flash) for layer in base.encoder.layers
+            _Block(layer, te, fuse, flash, fast) for layer in base.encoder.layers
         )
 
     def forward(self, ids, valid, *, objectives=(), return_hidden=False):
@@ -88,6 +95,9 @@ class _View(nn.Module):
             raise ValueError("Pad the batch to a multiple of 16 token positions")
         positions = torch.arange(ids.shape[1], device=ids.device)
         x = self.token_emb(ids.masked_fill(~valid, 21)) + self.pos_emb(positions)
+        if self.slim and x.is_cuda:
+            # Only the residual stream changes precision. Keep FP32 master weights.
+            x = x.to(torch.bfloat16)
         if self.packed:
             # Build segment boundaries once. Packed sequences cannot attend across proteins.
             idx = valid.flatten().nonzero().flatten()
@@ -102,27 +112,44 @@ class _View(nn.Module):
 
 @torch.no_grad()
 def build(base, kind):
-    """Copy the initial model and return (view, FP8 context factory) for one trial."""
-    if kind not in {"te_delayed", "te_current", "te_fused", "te_flash"}:
+    """Return a benchmark view and TE context factory for use inside BF16 autocast."""
+    mode = kind.removesuffix("_bf16")
+    fp8 = mode == kind
+    fused = mode in {"te_fused", "te_flash", "te_fast", "te_slim"}
+    if not fused and kind not in {"te_delayed", "te_current"}:
         raise ValueError(f"Unknown Transformer Engine variant {kind}")
     import transformer_engine.pytorch as te
-    from transformer_engine.common import recipe
 
     flash = None
-    if kind == "te_flash":
+    if mode == "te_flash":
         from flash_attn import flash_attn_varlen_qkvpacked_func
 
         flash = flash_attn_varlen_qkvpacked_func
-    scaling = (
-        recipe.Float8CurrentScaling if kind == "te_current" else recipe.DelayedScaling
-    )
-    config = scaling(fp8_format=recipe.Format.HYBRID)
+    if fp8:
+        from transformer_engine.common import recipe
+
+        scaling = (
+            recipe.Float8CurrentScaling
+            if mode == "te_current"
+            else recipe.DelayedScaling
+        )
+        config = scaling(fp8_format=recipe.Format.HYBRID)
+        ctx = partial(te.fp8_autocast, enabled=True, fp8_recipe=config)
+    else:
+        ctx = partial(te.fp8_autocast, enabled=False)
     device = base.token_emb.weight.device
     # Discard any random initialization done by TE when constructing the projections.
     with torch.random.fork_rng(devices=[device.index] if device.type == "cuda" else []):
-        view = _View(base, te, kind in {"te_fused", "te_flash"}, flash)
+        view = _View(
+            base,
+            te,
+            fused,
+            flash,
+            fast=mode in {"te_fast", "te_slim"},
+            slim=mode == "te_slim",
+        )
     view.train(base.training)
-    return view, partial(te.fp8_autocast, enabled=True, fp8_recipe=config)
+    return view, ctx
 
 
 def fp8_count(view):

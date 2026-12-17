@@ -27,14 +27,15 @@ class SpeedPlanTest(unittest.TestCase):
         }
         names = []
 
-        def worker(cmd, timeout):
+        def worker(cmd, timeout, check):
+            self.assertFalse(check)
             self.assertLessEqual(timeout, 560)
             name = cmd[-1]
             names.append(name)
             kind, _, budget = speed.split_trial(name)
             row = {
                 "name": name,
-                "precision": "bf16" if kind in ("native", "bf16") else "fp8",
+                "precision": speed.precision(kind),
                 "budget": budget,
                 "batch_hash": "fixture",
                 "stable": True,
@@ -76,6 +77,15 @@ class SpeedPlanTest(unittest.TestCase):
 
     def test_requested_order_without_extra_trials(self):
         self.assertEqual(self.plan(False, "torchao,bf16"), ["torchao", "bf16"])
+
+    def test_paired_precision_and_budget(self):
+        for block in ("te_fused", "te_flash", "te_fast", "te_slim"):
+            for suffix, budget in (("", 98_304), ("_large", 147_456)):
+                for mode, precision in (("", "fp8"), ("_bf16", "bf16")):
+                    kind, compiled, tokens = speed.split_trial(block + mode + suffix)
+                    self.assertEqual(speed.precision(kind), precision)
+                    self.assertFalse(compiled)
+                    self.assertEqual(tokens, budget)
 
     def test_invalid_trials_rejected_before_authentication(self):
         for trials in ("native,native", "native,,bf16", "../bf16", "native;other"):
