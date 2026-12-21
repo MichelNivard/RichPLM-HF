@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from fetch import download_verified, sha256
 from geometry import centered_coordinates
 from pack import AA
-from protocol import CS219_STATES
+from protocol import CS219_STATES, FOLDCOMP_WIDTHS
 from profiles import KEY, signature
 
 
@@ -61,13 +61,59 @@ def snapshot(cache, revision, limit):
     return shards
 
 
-def aligned_rows(path, expected_rows):
+# Native reconstruction slots, including O and (where present) Cβ, in pack.AA order.
+SLOT_COUNTS = np.zeros(256, dtype=np.uint8)
+SLOT_COUNTS[list(AA.encode())] = [2, 3, 5, 6, 8, 1, 7, 5, 6, 5, 5, 5, 4, 6, 8, 3, 4, 4, 11, 9]
+
+
+def decode_angles(name, column, offsets, sequences):
+    """Expand one Arrow batch to [residues, slots] in degrees before cropping."""
+    codes = column.field("codes")
+    if (
+        column.null_count or codes.null_count or codes.values.null_count
+        or not np.array_equal(codes.offsets.to_numpy(), offsets)
+    ):
+        raise ValueError(f"{name}: misaligned residue lists")
+    width = FOLDCOMP_WIDTHS[name]
+    # Arrow converts null integer elements to NaN. Zero is a valid angle code.
+    values = codes.values.values.to_numpy(zero_copy_only=False)
+    if name == "sidechain_torsion":
+        lengths = np.diff(codes.values.offsets.to_numpy())
+        expected = SLOT_COUNTS[np.frombuffer("".join(sequences).encode("ascii"), dtype=np.uint8)]
+        if not np.array_equal(lengths, expected):
+            raise ValueError("sidechain_torsion: slot count disagrees with sequence")
+        angles = np.full((len(lengths), width), np.nan, dtype="<f4")
+        angles[np.arange(width) < lengths[:, None]] = values
+        # The side-chain scale is a scalar per protein.
+        minimum = column.field("minimum").to_numpy(zero_copy_only=False)[:, None]
+        step = column.field("step").to_numpy(zero_copy_only=False)[:, None]
+    else:
+        if codes.type.value_type.list_size != width:
+            raise ValueError(f"{name}: unexpected slot count")
+        angles = values.astype("<f4").reshape(-1, width)
+        minimum = column.field("minimum").flatten().to_numpy(zero_copy_only=False)
+        step = column.field("step").flatten().to_numpy(zero_copy_only=False)
+        minimum = minimum.reshape(len(column), width)
+        step = step.reshape(len(column), width)
+    if not np.isfinite(minimum).all() or not np.isfinite(step).all() or (step < 0).any():
+        raise ValueError(f"{name}: invalid Foldcomp scale")
+    maximum = [4095, 4095, 2047] if name == "backbone_torsion" else 255
+    if (angles < 0).any() or (angles > maximum).any():
+        raise ValueError(f"{name}: invalid Foldcomp code")
+    # Broadcast each protein's own parameters to its residues, channel by channel.
+    lengths = np.diff(offsets)
+    angles *= np.repeat(step, lengths, axis=0)
+    angles += np.repeat(minimum, lengths, axis=0)
+    return angles
+
+
+def aligned_rows(path, expected_rows, *, foldcomp_groups=()):
     """Read nested numeric arrays as flat Arrow buffers, bounded by one batch."""
     parquet = pq.ParquetFile(path)
     if parquet.metadata.num_rows != expected_rows:
         raise ValueError(f"unexpected row count in {path}")
-    for batch in parquet.iter_batches(columns=COLUMNS, batch_size=1024):
-        seq, hashes, lengths, ss, cs, xyz, plddt, uids, accessions = batch.columns
+    for batch in parquet.iter_batches(columns=COLUMNS + list(foldcomp_groups), batch_size=1024):
+        seq, hashes, lengths, ss, cs, xyz, plddt, uids, accessions = batch.columns[: len(COLUMNS)]
         if any(col.null_count for col in batch.columns):
             raise ValueError("null protein field")
         offsets = ss.offsets.to_numpy()
@@ -86,10 +132,14 @@ def aligned_rows(path, expected_rows):
             raise ValueError("invalid 3Di or CS219 encoding")
         if not np.isfinite(coords).all() or not ((scores >= 0) & (scores <= 100)).all():
             raise ValueError("invalid coordinate or confidence value")
+        sequences = seq.to_pylist()
+        angles = [
+            decode_angles(name, batch.column(name), offsets, sequences) for name in foldcomp_groups
+        ]
         for uid, accession, value, digest, lo, hi in zip(
             uids.to_pylist(),
             accessions.to_pylist(),
-            seq.to_pylist(),
+            sequences,
             hashes.to_pylist(),
             offsets[:-1],
             offsets[1:],
@@ -106,10 +156,11 @@ def aligned_rows(path, expected_rows):
                 scores[lo:hi],
                 uid,
                 accession,
+                *(a[lo:hi] for a in angles),
             )
 
 
-def build_pool(cache, root, revision, shards):
+def build_pool(cache, root, revision, shards, *, foldcomp_groups=()):
     report = dict(
         dataset=DATASET,
         revision=revision,
@@ -120,6 +171,9 @@ def build_pool(cache, root, revision, shards):
         invalid=0,
         duplicates=0,
     )
+    if foldcomp_groups:
+        report["dataset"] = "local-foldcomp-parquet"
+        report["split_rule"] = "first 64 bits of SHA256(uniref30_id) mod 20: 0 valid, 1 test, else train"
     with ExitStack() as stack:
         db = sqlite3.connect(root / "identity.sqlite")
         stack.callback(db.close)
@@ -137,18 +191,24 @@ def build_pool(cache, root, revision, shards):
                 name: stack.enter_context((folder / f"{name}.bin").open("wb"))
                 for name in ("aa", "ss", "cs219", "xyz", "offsets", "profile_keys")
             }
+            for name in foldcomp_groups:
+                tracks[split][name] = stack.enter_context((folder / f"{name}.f32").open("wb"))
             tracks[split]["offsets"].write(bytes(8))
         for shard in shards:
             path = cache / Path(shard["name"]).name
-            for sequence, digest, ss, cs, coords, scores, uid, accession in aligned_rows(
-                path, shard["rows"]
+            for sequence, digest, ss, cs, coords, scores, uid, accession, *angles in aligned_rows(
+                path, shard["rows"], foldcomp_groups=foldcomp_groups
             ):
                 amino = sequence.translate(AA_IDS)
                 if len(amino) < 30 or 255 in amino:
                     report["invalid"] += 1
                     continue
                 # A stable full-chain split, even as the publisher adds more shards.
-                bucket = int(digest[:16], 16) % 10000
+                if foldcomp_groups:
+                    # Keep members of a cluster together even when protein sequences differ.
+                    bucket = int.from_bytes(hashlib.sha256(uid.encode()).digest()[:8], "big") % 20
+                else:
+                    bucket = int(digest[:16], 16) % 10000
                 split = SPLITS[bucket] if bucket < 2 else "train"
                 stats = report["splits"][split]
                 key = hashlib.sha256(amino).digest()  # screen.py hashes the encoded AA bytes.
@@ -172,6 +232,8 @@ def build_pool(cache, root, revision, shards):
                 out["ss"].write(ss[crop].tobytes())
                 out["cs219"].write(cs[crop].tobytes())
                 out["xyz"].write(xyz.tobytes())
+                for name, degrees in zip(foldcomp_groups, angles, strict=True):
+                    out[name].write(degrees[crop].tobytes())
                 stats["tokens"] += length
                 stats["rows"] += 1
                 stats["cropped"] += len(amino) > length

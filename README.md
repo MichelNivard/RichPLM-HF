@@ -6,6 +6,53 @@ This repository runs independently on Hugging Face Jobs or a single Linux GPU ma
 
 **On H200, start with compiled BF16 and calibrate at 147,456 padded tokens per GPU.** FP8 processed 16.1% more residues per second in the matched MLM runs. Compiled BF16 finished with lower validation loss. Joint training needs its own memory and throughput measurements.
 
+## Optional Foldcomp prediction heads
+
+`train.py --foldcomp-heads` adds any subset of the following losses. Omit the option for the original model and checkpoint format. The names match the three nested columns of the [335-protein pilot](https://huggingface.co/datasets/MichelNivard/RichPLM-Foldcomp-pilot/viewer/default/data). Each selected head is a separate linear projection from the final encoder state. Only the selected heads are allocated and their labels read.
+
+| Name | Output per residue | Loss |
+|---|---|---|
+| `backbone_torsion` | Three sine/cosine pairs for φ, ψ and outgoing ω | Mean squared error on both components |
+| `bond_angle` | Three standardized values for N–Cα–C, Cα–C–N and C–N–Cα | Mean squared error using training-only means and standard deviations |
+| `sidechain_torsion` | Up to 11 sine/cosine pairs in [native slot order](https://huggingface.co/datasets/MichelNivard/RichPLM-Foldcomp-pilot/blob/main/slots.json) | Mean squared error on defined slots |
+
+The side-chain stream includes O and Cβ placement angles as well as more distant atoms. It is broader than canonical χ angles. Each group contributes one term averaged over its observed angles, including at visible amino acids. All three together turn the default five-term joint objective into an equal-weight mean of eight terms. Termini with missing angles, absent slots and padding have zero weight. The pLDDT filter for Cα distances stays separate. The encoder never receives angle labels, slot masks or compression parameters.
+
+### Reproduce the pilot on CPU
+
+From this checkout, use Python 3.11 or later with NumPy 2, PyArrow 16 or later and PyTorch 2.5 or later. These commands use the single public Parquet file and run locally.
+
+```bash
+mkdir -p work
+rev=3735eeeee180a904fd19da6757747ccd31c9d0b8
+curl -fLsS "https://huggingface.co/datasets/MichelNivard/RichPLM-Foldcomp-pilot/resolve/$rev/data/data-00000-of-00001.parquet" -o work/pilot.parquet
+echo '5964e5e07eed88d0f52d3cdd9c81241c22bf025c3afb3757ea527620afc03fbf  work/pilot.parquet' | sha256sum -c -
+python smoke_foldcomp.py work/pilot.parquet
+```
+
+The check runs all eight combinations using a small two-layer encoder. Each run updates on 299 proteins and scores 22 validation and 14 test proteins without gradients. The split uses a hash of the UniRef30 cluster ID, with each unique sequence retained once. The default 512-residue context crops 12 chains, leaving 59,114 residues and 641,019 observed angles. A separate fixed-batch check fits eight training proteins to confirm all three losses can decrease.
+
+### Train and evaluate an ablation
+
+Prepare once, then use a fresh run directory for each selection. Pass just `--foldcomp-heads bond_angle` for one head, or list two or three names in any order. Keep the same seed and pack across runs. To train with the regular model, remove `--tiny` and choose a suitable device and batch budget.
+
+```bash
+export OMP_NUM_THREADS=2
+pack=work/foldcomp
+run=work/all-angles
+python foldcomp_pack.py work/pilot.parquet "$pack"
+tokens=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["splits"]["train"]["tokens"])' "$pack/manifest.json")
+python train.py "$pack" "$run" --arm joint --tiny --device cpu \
+  --tokens "$tokens" --padded-tokens 2048 --log-every 1 \
+  --foldcomp-heads backbone_torsion bond_angle sidechain_torsion
+python evaluate.py "$pack" "$pack/geometry" "$run/final.pt" "$run/valid" \
+  --device cpu --split valid --probe-steps 2
+```
+
+`foldcomp_pack.py` accepts a Parquet file or a directory of shards. It decodes `minimum + code * step` to degrees once, before applying the amino-acid crop. The local memory-mapped tracks cost 68 bytes per residue for all three groups. To pack fewer columns, give the packer the same `--foldcomp-heads` option. Training can then select any subset of the prepared groups. The original UniRef30 snapshot lacks these columns, so its established production workflow keeps the original objectives.
+
+`steps.jsonl` reports losses and label counts. The checkpoint stores the enabled heads and bond statistics. Resuming with a different set of heads fails. In `summary.json`, `native_foldcomp` reports mean absolute error in degrees across valid angles and separately at positions selected for MLM, with circular differences for torsions. For sequence-only prediction, call `model(ids, valid, objectives=tuple(model.foldcomp_heads))` on a loaded model and convert each prediction with `model.angle_degrees(name, output[name])`.
+
 ## What the comparison measures
 
 | Training arm | Active losses | Weight per term |

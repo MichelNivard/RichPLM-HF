@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from protocol import CS219_STATES
+from protocol import CS219_STATES, FOLDCOMP_WIDTHS, foldcomp_heads as canonical_heads
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,10 @@ def _training_block(layer, x, mask):
 
 
 class ProteinTransformer(nn.Module):
-    def __init__(self, preset, *, cs219=True, profiles=False):
+    def __init__(
+        self, preset, *, cs219=True, profiles=False, foldcomp_heads=(),
+        bond_mean=None, bond_std=None,
+    ):
         super().__init__()
         self.preset = preset
         d = preset.width
@@ -66,6 +69,28 @@ class ProteinTransformer(nn.Module):
         if profiles:
             self.aa_profile = nn.Linear(d, 20)
             self.three_di_profile = nn.Linear(d, 20)
+        # No angle targets, masks or per-chain scales are encoder inputs.
+        self.foldcomp_heads = nn.ModuleDict()
+        for name in canonical_heads(foldcomp_heads):
+            width = FOLDCOMP_WIDTHS[name]
+            if name == "bond_angle":
+                if bond_mean is None or bond_std is None:
+                    raise ValueError("bond_angle requires training-set means and standard deviations")
+                for key, values in (("bond_mean", bond_mean), ("bond_std", bond_std)):
+                    values = torch.as_tensor(values, dtype=torch.float32, device="cpu")
+                    if values.shape != (width,) or not torch.isfinite(values).all():
+                        raise ValueError(f"invalid {key}")
+                    self.register_buffer(key, values)
+                if (self.bond_std <= 0).any():
+                    raise ValueError("bond standard deviations must be positive")
+            else:
+                width *= 2  # one sine and one cosine for each torsion
+            # Training constructs on CPU. Keep each head and subsequent dropout
+            # draws reproducible regardless of which other heads are selected.
+            with torch.random.fork_rng(devices=[]):
+                offset = 1 + tuple(FOLDCOMP_WIDTHS).index(name)
+                torch.random.default_generator.manual_seed((torch.initial_seed() + offset) % 2**64)
+                self.foldcomp_heads[name] = nn.Linear(d, width)
         self._compiled_encode = None
         self._compiled_block = None
 
@@ -105,15 +130,35 @@ class ProteinTransformer(nn.Module):
         if "profiles" in objectives:
             out["aa_profile"] = self.aa_profile(h)
             out["three_di_profile"] = self.three_di_profile(h)
+        for name, head in self.foldcomp_heads.items():
+            if name in objectives:
+                pred = head(h)
+                out[name] = pred if name == "bond_angle" else pred.unflatten(-1, (-1, 2))
         return out
+
+    def angle_degrees(self, name, prediction):
+        """Inverse transform for inference. No Foldcomp metadata is needed."""
+        if name not in self.foldcomp_heads:
+            raise ValueError(f"head {name} is not enabled")
+        if name == "bond_angle":
+            return prediction.float() * self.bond_std + self.bond_mean
+        sine, cosine = prediction.float().unbind(-1)
+        return torch.rad2deg(torch.atan2(sine, cosine))
 
 
 def load_checkpoint_model(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=False)
+    state = ck["model_state_dict"]
+    names = [name for name in FOLDCOMP_WIDTHS if f"foldcomp_heads.{name}.weight" in state]
+    if ck.get("signature", {}).get("foldcomp_heads", names) != names:
+        raise ValueError("Foldcomp heads do not match checkpoint signature")
     model = ProteinTransformer(
         Preset(**ck["architecture"]),
-        cs219="cs219.weight" in ck["model_state_dict"],
-        profiles="aa_profile.weight" in ck["model_state_dict"],
+        cs219="cs219.weight" in state,
+        profiles="aa_profile.weight" in state,
+        foldcomp_heads=names,
+        bond_mean=state.get("bond_mean"),
+        bond_std=state.get("bond_std"),
     )
-    model.load_state_dict(ck["model_state_dict"])
+    model.load_state_dict(state)
     return model.to(device).eval(), ck

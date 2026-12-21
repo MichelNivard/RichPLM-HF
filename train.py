@@ -19,6 +19,7 @@ from model import Preset, ProteinTransformer
 from objectives import step_loss
 from protocol import (
     DEFAULT_PADDED_TOKENS,
+    FOLDCOMP_WIDTHS,
     GEOMETRY,
     H200_PADDED_TOKENS,
     LENGTH_GROUP,
@@ -27,6 +28,7 @@ from protocol import (
     PROFILE_VERSION,
     TOKEN_HEADS,
     compile_mode,
+    foldcomp_heads,
     is_h200,
 )
 from validation import PERCENT, ValidationCurve
@@ -87,6 +89,10 @@ def main():
     parser.add_argument("--arm", choices=PRIMARY + OPTIONAL + ("3di",), required=True)
     parser.add_argument("--geometry", type=Path)
     parser.add_argument(
+        "--foldcomp-heads", nargs="+", choices=tuple(FOLDCOMP_WIDTHS), default=(),
+        help="add one loss per selected Foldcomp target to this arm (default: none)",
+    )
+    parser.add_argument(
         "--tokens",
         type=int,
         required=True,
@@ -125,6 +131,10 @@ def main():
         help="disposable calibration, including 512-residue memory stress",
     )
     args = parser.parse_args()
+    try:
+        angles = foldcomp_heads(args.foldcomp_heads)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.sweep and (
         not args.calibration
         or (args.padded_tokens is not None and args.padded_tokens < 512)
@@ -160,7 +170,15 @@ def main():
     if args.arm in OPTIONAL and (data.loss_version < 5 or args.calibration):
         parser.error("optional arms require a UniRef30 pack with loss version 5 or later")
     profiles = data.loss_version == PROFILE_VERSION
-    model = ProteinTransformer(preset, cs219=data.loss_version >= 4, profiles=profiles).to(device)
+    missing = set(angles).difference(data.foldcomp_info.get("groups", ()))
+    if missing:
+        parser.error(f"pack lacks {sorted(missing)}. Prepare a pack using foldcomp_pack.py")
+    model = ProteinTransformer(
+        preset, cs219=data.loss_version >= 4, profiles=profiles,
+        foldcomp_heads=angles,
+        bond_mean=data.foldcomp_info.get("bond_mean"),
+        bond_std=data.foldcomp_info.get("bond_std"),
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01, fused=use_cuda)
     manifest = json.loads((args.pack / "manifest.json").read_text())
     selection = manifest.get("selection", {})
@@ -168,6 +186,8 @@ def main():
         if data.loss_version >= 4 and args.arm not in PRIMARY + OPTIONAL:
             parser.error("invalid UniRef30 production arm")
         expected = selection["settings"]
+        if list(angles) != expected.get("foldcomp_heads", []):
+            parser.error("production requires the Foldcomp heads chosen during calibration")
         compiled = expected.get("compile", False)
         if args.compile is not None and args.compile != compiled:
             parser.error("production requires the execution mode chosen by calibration")
@@ -211,6 +231,10 @@ def main():
         pack=sha256(args.pack / "manifest.json"),
         geo=sha256(args.geometry / "manifest.json") if args.geometry else None,
     )
+    if angles:
+        signature["foldcomp_heads"] = list(angles)
+        if rank == 0:
+            print("Foldcomp heads:", ", ".join(angles), flush=True)
     # Omit the key for eager runs to preserve old checkpoints and validation curves.
     if args.compile:
         signature["compile"] = True
@@ -325,6 +349,7 @@ def main():
                 device,
                 want_cs219=args.arm in ("joint", "tokens") and data.loss_version >= 4,
                 want_profiles=profiles and args.arm == "joint",
+                want_foldcomp=angles,
             )
             n = int(data.length[rows].sum())
             if args.sweep and step < 2:
@@ -418,6 +443,8 @@ def main():
                         cohort_source=selection.get("source"),
                         elapsed_seconds=time.monotonic() - started,
                     )
+                    if angles:
+                        report["foldcomp_heads"] = list(angles)
                     if args.sweep:
                         report.update(stats, stress_tokens=stress_tokens, steps=step)
                     if mode == "blocks":

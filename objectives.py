@@ -171,6 +171,22 @@ def profile_kl(logits, target, depth, include):
     return mean, mass, (weight > 0).sum()
 
 
+def angle_loss(model, name, prediction, degrees, valid):
+    """Average over defined angles. Invalid entries never enter nonlinear operations."""
+    use = valid.unsqueeze(-1) & torch.isfinite(degrees)
+    values = degrees.float().masked_fill(~use, 0)
+    if name == "bond_angle":
+        target = (values - model.bond_mean) / model.bond_std
+        errors = (prediction.float() - target).square()
+    else:
+        radians = torch.deg2rad(values)
+        target = torch.stack((radians.sin(), radians.cos()), dim=-1)
+        # Chord loss is continuous at ±180 degrees and stable at zero prediction.
+        errors = (prediction.float() - target).square().mean(-1)
+    count = use.sum()
+    return errors.masked_fill(~use, 0).sum() / count.clamp_min(1), count
+
+
 def step_loss(
     model,
     batch,
@@ -187,7 +203,12 @@ def step_loss(
     geometry = arm in GEOMETRY
     use_cs219 = arm in ("joint", "tokens") and loss_version >= 4
     use_profiles = arm == "joint" and loss_version == PROFILE_VERSION
-    if use_profiles and (len(batch) != 6 or batch[5] is None):
+    angles = batch[6] if len(batch) > 6 else {}
+    if set(angles) != set(getattr(model, "foldcomp_heads", ())):
+        raise ValueError("Foldcomp targets must match the enabled prediction heads")
+    if angles and loss_version < LOSS_VERSION:
+        raise ValueError("Foldcomp heads require the current joint loss protocol")
+    if use_profiles and (len(batch) < 6 or batch[5] is None):
         raise ValueError("missing aligned profile targets")
     profiles = batch[5] if use_profiles else None
     if use_cs219 and (len(batch) < 5 or batch[4] is None):
@@ -217,7 +238,9 @@ def step_loss(
         xyz = xyz[rows] if xyz is not None else None
         if use_profiles:
             profiles = tuple(t[rows] for t in profiles)
+        angles = {name: track[rows] for name, track in angles.items()}
         if start == stop:
+            angles = {name: torch.full_like(track, torch.nan) for name, track in angles.items()}
             if use_profiles:
                 profiles = tuple(torch.zeros_like(t) for t in profiles)
             # Empty shards must take part in DDP with a finite, zero-weight forward.
@@ -234,6 +257,7 @@ def step_loss(
         heads.add("cs219")
     if use_profiles:
         heads.add("profiles")
+    heads.update(angles)
     output = model(
         inputs,
         valid,
@@ -269,6 +293,9 @@ def step_loss(
                 output[name], prob, depth, include
             )
             counts[name + "_weight"] = weights[name]
+    for name in angles:
+        losses[name], weights[name] = angle_loss(model, name, output[name], angles[name], valid)
+        counts[name + "_labels"] = weights[name]
     if geometry:
         h = output["hidden"]
         if loss_version == 1:

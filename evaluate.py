@@ -220,6 +220,34 @@ def profile_metrics(model, data, panel, device):
     return result
 
 
+@torch.inference_mode()
+def foldcomp_metrics(model, data, panel, device):
+    """Report errors in degrees under the same fixed corruption as masked AA validation."""
+    names = tuple(model.foldcomp_heads)
+    totals = {name: torch.zeros(4, dtype=torch.float64, device=device) for name in names}
+    for rows, ids, valid, labels in panel.batches:
+        output = model(ids, valid, objectives=names, return_hidden=False)
+        targets = data.foldcomp_targets(rows, ids.size(1), device, names)
+        for name, degrees in targets.items():
+            error = model.angle_degrees(name, output[name]) - degrees
+            if name != "bond_angle":
+                error = (error + 180).remainder(360) - 180
+            use = valid.unsqueeze(-1) & torch.isfinite(degrees)
+            masked = use & (labels != -100).unsqueeze(-1)
+            absolute = error.abs().masked_fill(~use, 0)
+            totals[name] += torch.stack((
+                absolute.sum(), use.sum(), absolute.masked_fill(~masked, 0).sum(), masked.sum()
+            ))
+    result = {}
+    for name, values in totals.items():
+        total, count, selected, n = values.tolist()
+        result[name] = dict(
+            mae_degrees=total / count if count else None, labels=int(count),
+            masked_mae_degrees=selected / n if n else None, masked_labels=int(n),
+        )
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("pack", type=Path)
@@ -299,6 +327,8 @@ def main():
         )
     if version in (8, PROFILE_VERSION) and ck["signature"]["arm"] == "joint":
         summary["native_profiles"] = profile_metrics(model, data, panel, a.device)
+    if model.foldcomp_heads:
+        summary["native_foldcomp"] = foldcomp_metrics(model, data, panel, a.device)
     (a.out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary))
 

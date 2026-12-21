@@ -20,6 +20,15 @@ PRIMARY = ("mlm", "joint")
 OPTIONAL = ("distance", "tokens")
 GEOMETRY = ("joint", "distance")
 TOKEN_HEADS = ("joint", "tokens", "3di")
+FOLDCOMP_WIDTHS = {"backbone_torsion": 3, "bond_angle": 3, "sidechain_torsion": 11}
+
+
+def foldcomp_heads(names):
+    """Use a stable order for initialization, DDP reductions and resuming runs."""
+    names = tuple(names)
+    if len(set(names)) != len(names) or set(names).difference(FOLDCOMP_WIDTHS):
+        raise ValueError(f"expected distinct Foldcomp heads drawn from {tuple(FOLDCOMP_WIDTHS)}")
+    return tuple(name for name in FOLDCOMP_WIDTHS if name in names)
 
 
 def is_h200(gpu: str) -> bool:

@@ -10,6 +10,8 @@ from fetch import sha256
 from protocol import (
     BUCKETS,
     CS219_STATES,
+    FOLDCOMP_WIDTHS,
+    foldcomp_heads,
     LENGTH_GROUP,
     PROFILE_NAMES,
     pack_loss_version,
@@ -26,9 +28,11 @@ class Corpus:
         self.ss = np.memmap(root / "ss.bin", mode="r", dtype=np.uint8)
         manifest = json.loads((path / "manifest.json").read_text())
         self.loss_version = pack_loss_version(manifest)
-        self.profile_root = root
+        self.track_root = root
         self.profile_info = manifest.get("profiles", {}).get("coverage", {}).get(split)
         self.profiles = {}
+        self.foldcomp_info = manifest.get("foldcomp", {})
+        self.foldcomp_tracks = {}
         if self.loss_version >= 4:
             self.cs = np.memmap(root / "cs219.bin", mode="r", dtype=np.uint8)
             if len(self.cs) != len(self.aa):
@@ -100,7 +104,7 @@ class Corpus:
         result = []
         for name in PROFILE_NAMES:
             if name not in self.profiles:
-                stem = self.profile_root / (name + "_profile")
+                stem = self.track_root / (name + "_profile")
                 n = self.profile_info[name]["stored"]
                 ptr = np.memmap(stem.with_suffix(".ptr"), mode="r", dtype="<i8")
                 if (
@@ -130,7 +134,32 @@ class Corpus:
             result.extend((torch.from_numpy(p).to(device), torch.from_numpy(d).to(device)))
         return tuple(result)
 
-    def get(self, rows, want_ss, want_xyz, device, *, want_cs219=False, want_profiles=False):
+    def foldcomp_targets(self, rows, width, device, names):
+        """Read only enabled degree tracks. Invalid slots, termini and padding are NaN."""
+        pos = np.arange(width)
+        valid = pos < self.length[rows, None]
+        idx = np.where(valid, self.off[rows, None] + pos, 0)
+        targets = {}
+        for name in foldcomp_heads(names):
+            if name not in self.foldcomp_info.get("groups", ()):
+                raise ValueError(f"pack lacks {name}. Prepare it with foldcomp_pack.py")
+            if name not in self.foldcomp_tracks:
+                path = self.track_root / (name + ".f32")
+                channels = FOLDCOMP_WIDTHS[name]
+                if not path.is_file() or path.stat().st_size != len(self.aa) * channels * 4:
+                    raise ValueError(f"incomplete {name} track")
+                self.foldcomp_tracks[name] = np.memmap(
+                    path, mode="r", dtype="<f4", shape=(len(self.aa), channels)
+                )
+            values = self.foldcomp_tracks[name][idx]
+            values[~valid] = np.nan
+            targets[name] = torch.from_numpy(values).to(device)
+        return targets
+
+    def get(
+        self, rows, want_ss, want_xyz, device, *,
+        want_cs219=False, want_profiles=False, want_foldcomp=(),
+    ):
         length = self.length[rows]
         pos = np.arange((length.max() + 7) // 8 * 8, dtype=np.int64)
         valid = pos < length[:, None]
@@ -153,6 +182,10 @@ class Corpus:
             idx = np.where(valid & (ptr >= 0), ptr + pos, 0)
             xyz = tensor(np.where((valid & (ptr >= 0))[:, :, None], self.xyz[idx], np.nan))
         batch = aa, tensor(valid), ss, xyz
+        profiles = self.profile_targets(rows, len(pos), device) if want_profiles else None
+        if want_foldcomp:
+            angles = self.foldcomp_targets(rows, len(pos), device, want_foldcomp)
+            return (*batch, cs, profiles, angles)
         if want_profiles:
-            return (*batch, cs, self.profile_targets(rows, len(pos), device))
+            return (*batch, cs, profiles)
         return (*batch, cs) if want_cs219 else batch
