@@ -1,4 +1,4 @@
-"""Submit a private one-million-protein experiment to Hugging Face Jobs."""
+"""Plan or submit a private UniRef90 comparison to Hugging Face Jobs."""
 
 import argparse
 from decimal import Decimal
@@ -10,6 +10,7 @@ from huggingface_hub import HfApi
 from hf_stage import PRICES, check_price, stage, submit
 from hf_prepare import HOLDOUT
 from fetch import sha256
+from protocol import LOSS_COUNTS
 
 # Microdollars per minute. Abort if the live per-minute price exceeds this figure.
 GPU_TYPES = ("rtx-pro-6000", "a100-large", "l40sx1", "h200")
@@ -63,9 +64,73 @@ def ledger(api, repo):
     return jobs, cost
 
 
+def launch90(p, a, api, jobs, spent):
+    """Run all selected arms on the same local pack in a single H200 job."""
+    counts = a.losses or list(LOSS_COUNTS)
+    rows = a.proteins if a.proteins is not None else 100_000
+    if len(set(counts)) != len(counts):
+        p.error("Choose distinct loss counts")
+    if not 1 <= rows <= 1_000_000:
+        p.error("The HF pilot accepts 1 to 1,000,000 training proteins per model")
+    if a.flavor not in (None, "h200"):
+        p.error("The UniRef90 HF recipe uses --flavor h200")
+    price = PRICES["h200"]
+    limit = 55 if a.minutes is None else a.minutes
+    minutes = min(limit, LIMITS["gpu"], (int(a.max_usd * 1_000_000) - spent) // price - 2)
+    if minutes < 12:
+        p.error("Reserve at least 12 minutes for staging, training and checkpoint uploads")
+    hw = next(h for h in api.list_jobs_hardware() if h.name == "h200")
+    check_price(hw, "h200")
+    resume = None
+    if a.resume:
+        if not jobs:
+            p.error("No prior job for this repository")
+        # Reuse the initial immutable source bundle when rebuilding the pack.
+        original = jobs[0].environment
+        rev, digest = original.get("CODE_REV"), original.get("CODE_SHA")
+        if not rev or not digest or any(
+            j.flavor != "h200"
+            or j.environment.get("PHASE") != "u90"
+            or j.environment.get("TRAIN_ROWS") != str(rows)
+            or j.environment.get("LOSS_COUNTS") != " ".join(map(str, counts))
+            or j.environment.get("CODE_REV") != rev
+            or j.environment.get("CODE_SHA") != digest
+            for j in jobs
+        ):
+            p.error("Use the original UniRef90 experiment, protein count and loss selection")
+        info = api.model_info(a.repo)
+        if not info.private or any(f.rfilename == "runs/summary.json" for f in info.siblings):
+            p.error("Resume requires an incomplete, private experiment")
+        resume = info.sha
+    elif jobs or api.repo_exists(a.repo):
+        p.error("Choose a fresh output repository or use --resume")
+    cost = price * (minutes + 2)
+    print(
+        f"UniRef90 H200, {rows:,} train + 5,000 validation, losses {counts}, "
+        f"timeout {minutes} min, cumulative upper bound ${(spent + cost) / 1e6:.4f}",
+        flush=True,
+    )
+    if not a.execute:
+        print("Dry run. Add --execute to submit.")
+        return
+    if api.get_credits().balance_usd < cost / 1e6:
+        p.error("Insufficient available credits")
+    if not a.resume:
+        api.create_repo(a.repo, private=True, repo_type="model", exist_ok=False)
+        rev, digest = stage(a.repo, "u90")
+    submit(
+        a.repo, "u90", rev, digest, minutes, resume_rev=resume,
+        gpu_flavor="h200", rows=rows, counts=counts,
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("cpu", "gpu", "status"))
+    p.add_argument("action", choices=("cpu", "gpu", "status"),
+                   help="gpu runs UniRef90. cpu prepares the legacy UniRef30 experiment")
+    p.add_argument("--legacy", action="store_true", help="Use the screened UniRef30 GPU path")
+    p.add_argument("--proteins", type=int, help="UniRef90 training proteins per arm (default 100,000)")
+    p.add_argument("--losses", choices=LOSS_COUNTS, type=int, nargs="+", help="default 1 5 8")
     p.add_argument(
         "--repo", required=True, help="Your own private Hub model for this experiment"
     )
@@ -78,13 +143,13 @@ def main():
         action="store_true",
         help="CPU preparation only. Add AA and 3Di profile supervision to the five joint losses.",
     )
-    p.add_argument("--max-usd", type=Decimal, default=Decimal("24"))
+    p.add_argument("--max-usd", type=Decimal, help="Cumulative cap for this repo (default 5, legacy 24)")
     p.add_argument(
         "--flavor",
         choices=GPU_TYPES,
-        help="Single GPU model. Default RTX PRO 6000 for fresh runs",
+        help="UniRef90 uses H200. Legacy jobs default to RTX PRO 6000",
     )
-    p.add_argument("--minutes", type=int, help="Optional lower timeout for this job")
+    p.add_argument("--minutes", type=int, help="Timeout in minutes (UniRef90 default 55)")
     p.add_argument(
         "--resume", action="store_true", help="Restore the last saved production state"
     )
@@ -92,6 +157,11 @@ def main():
         "--execute", action="store_true", help="Stage files and start billable compute"
     )
     a = p.parse_args()
+    u90 = a.action == "gpu" and not a.legacy
+    if a.max_usd is None:
+        a.max_usd = Decimal("5" if u90 else "24")
+    if not u90 and (a.proteins is not None or a.losses is not None):
+        p.error("--proteins and --losses are for UniRef90 GPU runs")
     if a.profiles and a.action != "cpu":
         p.error("Use --profiles during CPU preparation. GPU runs follow the frozen pack.")
     api = HfApi()
@@ -106,6 +176,8 @@ def main():
         p.error("Choose a positive budget")
     if any(j.status.stage not in FINISHED for j in jobs):
         p.error("This output repository has an active job")
+    if u90:
+        return launch90(p, a, api, jobs, spent)
     budget = int(a.max_usd * 1_000_000)
     gpu = a.action == "gpu"
     if a.flavor and not gpu:

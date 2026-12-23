@@ -10,6 +10,7 @@ class ShardedObjective(torch.nn.Module):
         super().__init__()
         self.encoder = encoder
         self.arm = args.arm
+        self.mlm_weight = getattr(args, "mlm_weight", None)
         self.seed = args.seed
         self.pairs = args.pairs
         self.loss_version = loss_version
@@ -25,6 +26,7 @@ class ShardedObjective(torch.nn.Module):
             self.pairs,
             loss_version=self.loss_version,
             shard=self.shard,
+            mlm_weight=self.mlm_weight,
         )
 
 

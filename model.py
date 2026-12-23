@@ -6,7 +6,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from protocol import CS219_STATES, FOLDCOMP_WIDTHS, foldcomp_heads as canonical_heads
+from protocol import (
+    CS219_STATES, DEFAULT_CONTEXT, DEFAULT_MODEL_SIZE, FOLDCOMP_WIDTHS, MODEL_SPECS,
+    context_buckets, foldcomp_heads as canonical_heads,
+)
 
 
 @dataclass(frozen=True)
@@ -16,9 +19,21 @@ class Preset:
     heads: int = 12
     feedforward: int = 3072
     rank: int = 128
+    context: int = DEFAULT_CONTEXT
+
+    @classmethod
+    def for_size(cls, size=DEFAULT_MODEL_SIZE, context=DEFAULT_CONTEXT):
+        context_buckets(context)
+        spec = MODEL_SPECS[size]
+        width = spec.width
+        return cls(width, spec.layers, width // 64, width * 4, context=context)
 
     def to_dict(self):
-        return asdict(self)
+        fields = asdict(self)
+        # Keep signatures of existing 512-position checkpoints byte-compatible.
+        if self.context == DEFAULT_CONTEXT:
+            fields.pop("context")
+        return fields
 
 
 def _training_block(layer, x, mask):
@@ -46,7 +61,7 @@ class ProteinTransformer(nn.Module):
         d = preset.width
         self.pair_rank = preset.rank
         self.token_emb = nn.Embedding(23, d)
-        self.pos_emb = nn.Embedding(512, d)
+        self.pos_emb = nn.Embedding(preset.context, d)
         layer = nn.TransformerEncoderLayer(
             d,
             preset.heads,
@@ -62,7 +77,7 @@ class ProteinTransformer(nn.Module):
         self.three_di = nn.Linear(d, 20)
         self.distance_left_head = nn.Linear(d, preset.rank)
         self.distance_right_head = nn.Linear(d, preset.rank)
-        self.distance_relpos_bias = nn.Embedding(512, 1)
+        self.distance_relpos_bias = nn.Embedding(preset.context, 1)
         nn.init.zeros_(self.distance_relpos_bias.weight)
         if cs219:
             self.cs219 = nn.Linear(d, CS219_STATES)
@@ -148,12 +163,16 @@ class ProteinTransformer(nn.Module):
 
 def load_checkpoint_model(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=False)
+    preset = Preset(**ck["architecture"])
+    saved = ck.get("signature", {}).get("preset")
+    if saved is not None and Preset(**saved) != preset:
+        raise ValueError("checkpoint architecture does not match training signature")
     state = ck["model_state_dict"]
     names = [name for name in FOLDCOMP_WIDTHS if f"foldcomp_heads.{name}.weight" in state]
     if ck.get("signature", {}).get("foldcomp_heads", names) != names:
         raise ValueError("Foldcomp heads do not match checkpoint signature")
     model = ProteinTransformer(
-        Preset(**ck["architecture"]),
+        preset,
         cs219="cs219.weight" in state,
         profiles="aa_profile.weight" in state,
         foldcomp_heads=names,

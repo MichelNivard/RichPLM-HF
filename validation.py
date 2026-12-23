@@ -7,11 +7,23 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from model import Preset
 from objectives import corrupt
 
 # Select the first completed optimizer step crossing each exposure fraction.
 PERCENT = (0, 1, 2, *range(5, 101, 5))
 SEED = 91
+
+
+def training_stream(signature):
+    """Fields shared by matched arms, preserving the original default report format."""
+    fields = (
+        "pack", "geo", "seed", "batch", "tokens", "compile", "compile_mode", "length_group", "peak_lr",
+    )
+    stream = {k: signature[k] for k in fields if k in signature}
+    if "preset" in signature and Preset(**signature["preset"]) != Preset():
+        stream["preset"] = signature["preset"]
+    return stream
 
 
 class MaskedPanel:

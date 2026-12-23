@@ -53,6 +53,10 @@ def stage(repo, phase, *, mmseqs=None, catalog=None):
     elif phase == "gpu":
         for n in ("hf_calibrate.py", "hf_train.py", "hf_compare.py", "attention_audit.py"):
             files[n] = SOURCE / n
+    elif phase == "u90":
+        files["hf_u90.sh"] = SOURCE / "hf90.sh"
+        for n in ("uniref90.py", "hf90.py", "hf_train.py"):
+            files[n] = SOURCE / n
     else:
         raise ValueError(phase)
     with tempfile.TemporaryDirectory() as tmp:
@@ -90,13 +94,15 @@ def submit(
     resume_rev=None,
     gpu_flavor="rtx-pro-6000",
     profiles=False,
+    rows=None,
+    counts=None,
 ):
     api = HfApi()
     ns = repo.split("/")[0]
     if api.whoami()["name"] != ns or not api.model_info(repo).private:
         raise ValueError("Check your account and output visibility")
-    gpu = phase == "gpu"
-    if phase not in ("cpu", "gpu") or minutes < 1 or minutes > (478 if gpu else 115):
+    gpu = phase in ("gpu", "u90")
+    if phase not in ("cpu", "gpu", "u90") or minutes < 1 or minutes > (478 if gpu else 115):
         raise ValueError("Time limit out of range")
     if gpu_flavor not in PRICES or gpu_flavor == "cpu-xl":
         raise ValueError("Unsupported GPU")
@@ -120,7 +126,12 @@ def submit(
         PYTHONUNBUFFERED="1",
         TIME_LIMIT_MIN=str(minutes),
     )
-    if gpu:
+    if phase == "u90":
+        if flavor != "h200" or not rows or not counts:
+            raise ValueError("Expected H200, a training count and loss selection")
+        env.update(TRAIN_ROWS=str(rows), LOSS_COUNTS=" ".join(map(str, counts)),
+                   RESUME_REV=resume_rev or "")
+    elif gpu:
         if profiles:
             raise ValueError("GPU runs inherit profile settings from the prepared pack")
         if not pack_rev:
@@ -147,7 +158,7 @@ def submit(
         timeout=str(minutes) + "m",
         scheduling_timeout="6h" if gpu else "30m",
         attempts=1,
-        name="richplm-1m-" + phase,
+        name="richplm-uniref90" if phase == "u90" else "richplm-1m-" + phase,
         namespace=ns,
     )
     print("Job", job.url, job.status.stage, flush=True)

@@ -197,6 +197,7 @@ def step_loss(
     distance_mode="full",
     loss_version=LOSS_VERSION,
     shard=None,
+    mlm_weight=None,
 ):
     if arm not in PRIMARY + OPTIONAL + ("3di",) or (arm in OPTIONAL and loss_version < 5):
         raise ValueError("arm incompatible with the requested loss version")
@@ -321,6 +322,13 @@ def step_loss(
             if shard is not None:
                 weights["distance_global"] = use.flatten(1).any(1).sum()
                 weights["distance_long"] = distant.flatten(1).any(1).sum()
+    def combine(values):
+        # The first term is always MLM. Missing labels have zero contribution.
+        # Keep the original equal-weight reduction for legacy checkpoints.
+        if mlm_weight is None or len(values) == 1:
+            return values.mean()
+        return mlm_weight * values[0] + (1 - mlm_weight) * values[1:].mean()
+
     if shard is not None:
         # DDP averages gradients across ranks. Normalize by global label counts
         # (or eligible protein counts for distance), even for a sparse tail batch.
@@ -340,12 +348,14 @@ def step_loss(
         denom = stats[n : 2 * n]
         denom = torch.where(denom > 0, denom, 1.0)
         means = stats[:n] / denom
-        loss = (values * local / denom).mean() * shard[1]
+        loss = combine(values * local / denom) * shard[1]
         parts = dict(zip(losses, means))
         parts.update(zip(counts, stats[2 * n :]))
-        return loss, {**parts, "total_loss": means.mean()}
+        return loss, {**parts, "total_loss": combine(means)}
     if loss_version == 1:
         loss = losses["mlm"] + 0.5 * losses.get("3di", 0) + 0.25 * losses.get("distance", 0)
+    elif mlm_weight is not None:
+        loss = combine(torch.stack(list(losses.values())))
     else:
         loss = sum(losses.values()) / len(losses)
     parts = {name: value.detach() for name, value in losses.items()}
