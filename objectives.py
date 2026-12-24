@@ -93,8 +93,11 @@ def distance_scores(model, hidden, separation):
 
 def full_predictions(model, hidden, xyz, valid):
     confident = valid & torch.isfinite(xyz).all(-1)
-    rows = torch.where(confident.sum(1) >= 2)[0]
-    if rows.numel() == 0:
+    # Padded or unlabelled rows contribute zero under protein_mean.
+    # A full slice avoids a device-to-host size query and two dense gathers.
+    dense = getattr(model, "dense_pairs", False)
+    rows = slice(None) if dense else torch.where(confident.sum(1) >= 2)[0]
+    if not dense and rows.numel() == 0:
         empty = hidden.new_empty((0, 0, 0), dtype=torch.float32)
         return empty, empty, empty.bool(), rows
     confident = confident[rows]

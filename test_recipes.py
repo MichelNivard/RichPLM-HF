@@ -46,6 +46,9 @@ class RecipesTest(unittest.TestCase):
             curve = json.loads((folder / "validation_curve.json").read_text())
             masks.append(curve["mask_hash"])
             self.assertEqual(curve["signature"]["losses"], count)
+            self.assertEqual(curve["signature"]["engram_width"], 64)
+            self.assertEqual(curve["signature"]["optimizer"], "muon-grouped-adamw-v1")
+            self.assertEqual(curve["signature"]["muon_peak"], 0.012)
             self.assertEqual(curve["points"][-1]["proteins"], 4)
             self.assertEqual(curve["points"][-1]["tokens"], 176)
             for record in (folder / "steps.jsonl").read_text().splitlines():

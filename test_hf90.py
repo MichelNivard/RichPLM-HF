@@ -51,7 +51,7 @@ class LauncherTest(unittest.TestCase):
         def inspect_bundle(**kwargs):
             with tarfile.open(kwargs["path_or_fileobj"]) as bundle:
                 self.assertTrue({"hf_u90.sh", "hf90.py", "train.py", "uniref90.py",
-                                 "hf_train.py", "protocol.py"} <= set(bundle.getnames()))
+                                 "hf_train.py", "protocol.py", "muon.py", "packed.py"} <= set(bundle.getnames()))
                 for name in bundle.getnames():
                     if name.endswith(".py"):
                         compile(bundle.extractfile(name).read(), name, "exec")
@@ -83,6 +83,18 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(opts["env"]["RESUME_REV"], "initial")
         self.assertEqual(opts["env"]["CODE_REV"], "code")
         self.assertEqual(opts["timeout"], "36m")
+
+    def test_mixed_worker(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = root / "8"
+        folder.mkdir()
+        (folder / "final.pt").touch()
+        with patch.object(hf90, "upload"), patch.object(hf90.subprocess, "Popen") as start:
+            start.return_value.returncode = 0
+            hf90.train("me/out", root / "pack", folder, 8, time.time() + 1800)
+            cmd = start.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--backend") + 1], "mixed")
+            self.assertNotIn("--compile", cmd)
 
     def test_worker_reuses_pack_and_skips_uploaded_model(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

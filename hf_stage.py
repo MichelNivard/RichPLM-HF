@@ -55,7 +55,7 @@ def stage(repo, phase, *, mmseqs=None, catalog=None):
             files[n] = SOURCE / n
     elif phase == "u90":
         files["hf_u90.sh"] = SOURCE / "hf90.sh"
-        for n in ("uniref90.py", "hf90.py", "hf_train.py"):
+        for n in ("uniref90.py", "hf90.py", "hf_train.py", "muon.py", "packed.py"):
             files[n] = SOURCE / n
     else:
         raise ValueError(phase)

@@ -1,6 +1,8 @@
 # RichPLM on Hugging Face Jobs
 
-The default experiment trains **three matched 114M models** on [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelNivard/RichPLM-UniRef90-2025-03). One H200 job prepares the data once, then runs the 1-, 5- and 8-loss models sequentially. Every model uses the same 100,000 training proteins, 5,000 held-out proteins, 512-position context, 98,304 padded tokens per step, seed 7, compiled BF16 and fused AdamW. The default is a bounded pilot. The [Anvil run plan](https://github.com/MichelNivard/RichPLM-Pilot#readme) covers the whole release and larger sizes.
+The default experiment trains **three matched models of about 129M parameters each** on [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelNivard/RichPLM-UniRef90-2025-03). One H200 job prepares the data once, then runs the 1-, 5- and 8-loss models sequentially. Every model uses the same 100,000 training proteins, 5,000 held-out proteins, 512-position context, 98,304 padded tokens per step, seed 7, packed attention and grouped Muon plus AdamW. The default is a bounded pilot. The [Anvil run plan](https://github.com/MichelNivard/RichPLM-Pilot#readme) covers the whole release and larger sizes.
+
+The H200 worker uses the Speedrun mixed-precision schedule. Attention, embeddings, heads, and the first and last two transformer layers stay out of FP8. Only the inner layers’ linear projections use FP8 from 3% to 80% of training. Validation uses the native model. Resumable checkpoints include optimizer and Transformer Engine scaling state.
 
 ## Start a comparison
 
@@ -25,9 +27,9 @@ python launch.py gpu --repo "$OUT" --execute
 python launch.py status --repo "$OUT"
 ```
 
-Use the job URL printed by the launcher for live logs. Preparation happens on the same worker. It downloads verified Parquet shards until the requested rows are available and packs the same contiguous sequence crop and aligned targets for all runs. Each training row is presented once per model. The learning rate peaks at 0.0003 after 3% of the planned non-padding residues, then follows a cosine schedule.
+Use the job URL printed by the launcher for live logs. Preparation happens on the same worker. It downloads verified Parquet shards until the requested rows are available and packs the same contiguous sequence crop and aligned targets for all runs. Each training row is presented once per model. The job records the encoder and optimizer settings in `runs/plan.json`.
 
-To change the pilot, supply `--proteins N` (up to 1,000,000 training proteins per arm) or a subset such as `--losses 5 8` on both the preview and submission. Use a new output name for each comparison. Increase `--minutes` and the cumulative `--max-usd` explicitly if needed. The time limit includes preparation, compilation and uploads.
+To change the pilot, supply `--proteins N` (up to 1,000,000 training proteins per arm) or a subset such as `--losses 5 8` on both the preview and submission. Use a new output name for each comparison. Increase `--minutes` and the cumulative `--max-usd` explicitly if needed. The time limit includes preparation, training and uploads.
 
 ## Read results or resume
 
@@ -51,6 +53,26 @@ python launch.py gpu --repo "$OUT" --resume --max-usd 10 --execute
 
 Resume uses the original code bundle, reconstructs the pack and verifies its recorded hashes. It skips completed models and continues the incomplete one from the last uploaded checkpoint. A failure before that first checkpoint can require restarting an arm. The launcher refuses to start another job for an active or completed comparison.
 
+## Speedrun encoder
+
+The 1-, 5- and 8-loss runs share the encoder from the [15M-protein Speedrun recipe](https://github.com/MichelNivard/RichPLM-Speedrun-HF/tree/1fa435bee3e5d5d813a633953492923453c23231). The engram reads **only the corrupted amino-acid sequence**. One table uses neighbours at −1 and +1. The other uses −2, −1, +1 and +2. Both exclude the centre. The alphabet contains 20 residues, a boundary and a mask. Keys are formed separately for each chain before packing.
+
+Each lookup returns a vector of the width below. A bias-free projection combines the two vectors, then a learned gain per channel, initialized to 0.25, scales the addition to the token and position embeddings. All transformer layers are retained. Dropout is zero. No structural labels, protein names or family annotations enter the network.
+
+| Backbone preset | Layers × hidden width | Context shown | Width per lookup | Engram parameters | Total with 8 losses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `100m` | 16 × 768 | 512 | 64 | 15,122,432 | 129,361,186 |
+| `200m` | 16 × 1,024 | 512 | 64 | 15,155,456 | 217,805,090 |
+| `400m` | 32 × 1,024 | 768 | 64 | 15,155,456 | 419,607,074 |
+| `600m` | 32 × 1,280 | 1,024 | 128 | 30,375,680 | 662,096,930 |
+| `1b` | 36 × 1,536 | 1,024 | 128 | 30,441,472 | 1,052,827,682 |
+
+The preset determines engram width independently of context. `200m` is available through `train.py --model-size 200m`. The 15M-protein experiment used the `100m` preset with eight losses. Larger presets and other loss counts need their own measurements.
+
+Muon updates the encoder attention and feed-forward matrices with five Newton–Schulz steps. AdamW uses 10× the base rate for token, position and engram tables, 3× for prediction heads and 1× for remaining parameters. The base AdamW and Muon peaks are 0.0003 and 0.012. The `1b` preset retains its lower base rate of 0.0001 and scales Muon to 0.004. These larger-model rates are starting points. Training uses 3% warmup and cosine decay to 10% of peak by real residue count.
+
+Use `model.load_checkpoint_model(path, device)` for inference. It reads the saved engram dimensions and supports the original Speedrun model and older checkpoints without an engram. The historical `--arm` interface retains the original encoder and AdamW. Use a fresh run directory for a new recipe. Resume an older run with its original code.
+
 ## What the three models learn
 
 Each model starts from the same encoder initialization and sees the same crops, minibatch order and masked positions within a size. Inputs are amino acids only. The number in each run directory identifies the loss recipe.
@@ -72,8 +94,10 @@ The source is [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelN
 For a local run, install PyTorch 2.5–2.x with the correct accelerator support, PyArrow 16–26 and NumPy 2. Use Linux with `curl`. The following test works offline on CPU with synthetic Parquet fixtures. It covers an interrupted eight-loss run and checks the final weights against uninterrupted training.
 
 ```bash
-OMP_NUM_THREADS=1 python -m unittest test_recipes test_uniref90 test_hf90
+OMP_NUM_THREADS=1 python -m unittest test_engram test_recipes test_uniref90 test_hf90
 ```
+
+The Jobs launcher uses `100m` at 512 positions. For local single-GPU training, `--backend mixed` reproduces the H200 execution path with NVIDIA Transformer Engine in `nvcr.io/nvidia/pytorch:25.06-py3`. Use it without `--compile`. Use `--backend packed --compile` for packed BF16 on a supported CUDA FlashAttention build. The local default `--backend native` uses regular padded PyTorch attention and the same engram and optimizer.
 
 The following example downloads a verified subset and trains on one local GPU. Use a fresh directory. It will consume GPU time. `--limit` counts all rows including validation, while the Jobs option `--proteins` counts training rows only.
 

@@ -51,10 +51,43 @@ def _training_block(layer, x, mask):
     return x + layer.dropout2(layer.linear2(h))
 
 
+class FlankMemory(nn.Module):
+    """Exact bidirectional n-grams over the MLM-corrupted sequence.
+
+    IDs 0..19 are residues, 20 is a boundary and 21 is the mask symbol in
+    the lookup alphabet. Neither lookup includes the centre position.
+    """
+
+    def __init__(self, width, engram_width):
+        super().__init__()
+        self.near = nn.Embedding(22**2, engram_width)
+        self.wide = nn.Embedding(22**4, engram_width)
+        self.proj = nn.Linear(2 * engram_width, width, bias=False)
+        self.gain = nn.Parameter(torch.full((width,), 0.25))
+
+    @staticmethod
+    def keys(ids, valid):
+        # Work in the padded per-chain grid before any packing. Unknown
+        # and padded positions are boundaries, never adjacent proteins.
+        x = torch.where(ids == 22, 21, ids.clamp_max(20)).masked_fill(~valid, 20)
+        x = F.pad(x, (2, 2), value=20)
+        near = x[:, 1:-3] * 22 + x[:, 3:-1]
+        wide = (x[:, :-4] * (22**2) + near) * 22 + x[:, 4:]
+        return near, wide
+
+    def forward(self, ids, valid, indices=None):
+        near, wide = self.keys(ids, valid)
+        if indices is not None:
+            near = near.flatten().index_select(0, indices)
+            wide = wide.flatten().index_select(0, indices)
+        features = torch.cat((self.near(near), self.wide(wide)), dim=-1)
+        return self.gain * self.proj(features)
+
+
 class ProteinTransformer(nn.Module):
     def __init__(
         self, preset, *, cs219=True, profiles=False, foldcomp_heads=(),
-        bond_mean=None, bond_std=None,
+        bond_mean=None, bond_std=None, engram_width=0,
     ):
         super().__init__()
         self.preset = preset
@@ -66,7 +99,7 @@ class ProteinTransformer(nn.Module):
             d,
             preset.heads,
             preset.feedforward,
-            dropout=0.1,
+            dropout=0.0 if engram_width else 0.1,
             activation="gelu",
             batch_first=True,
             norm_first=True,
@@ -106,6 +139,8 @@ class ProteinTransformer(nn.Module):
                 offset = 1 + tuple(FOLDCOMP_WIDTHS).index(name)
                 torch.random.default_generator.manual_seed((torch.initial_seed() + offset) % 2**64)
                 self.foldcomp_heads[name] = nn.Linear(d, width)
+        # Zero is the original encoder for historical --arm runs and checkpoints.
+        self.engram = FlankMemory(d, engram_width) if engram_width else None
         self._compiled_encode = None
         self._compiled_block = None
 
@@ -124,6 +159,8 @@ class ProteinTransformer(nn.Module):
     def encode(self, ids, valid):
         pos = torch.arange(ids.size(1), device=ids.device)
         h = self.token_emb(ids) + self.pos_emb(pos)
+        if self.engram is not None:
+            h = h + self.engram(ids, valid)
         if self.training and self._compiled_block is not None:
             # Unlike src_key_padding_mask, True in the SDPA mask denotes a valid key.
             mask = valid[:, None, None, :]
@@ -161,6 +198,19 @@ class ProteinTransformer(nn.Module):
         return torch.rad2deg(torch.atan2(sine, cosine))
 
 
+def checkpoint_engram_width(state, signature):
+    """Read native and original Speedrun weights. Old checkpoints have no tables."""
+    table = state.get("engram.near.weight")
+    width = 0 if table is None else table.shape[1]
+    if (signature.get("engram", bool(width)) != bool(width)
+            or signature.get("engram_width", width) != width):
+        raise ValueError("engram width does not match checkpoint signature")
+    if width and (table.shape != (22**2, width) or "engram.wide.weight" not in state
+                  or state["engram.wide.weight"].shape != (22**4, width)):
+        raise ValueError("inconsistent engram tables")
+    return width
+
+
 def load_checkpoint_model(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     preset = Preset(**ck["architecture"])
@@ -173,6 +223,7 @@ def load_checkpoint_model(path, device):
         raise ValueError("Foldcomp heads do not match checkpoint signature")
     model = ProteinTransformer(
         preset,
+        engram_width=checkpoint_engram_width(state, ck.get("signature", {})),
         cs219="cs219.weight" in state,
         profiles="aa_profile.weight" in state,
         foldcomp_heads=names,

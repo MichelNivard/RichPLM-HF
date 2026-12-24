@@ -11,9 +11,10 @@ import time
 
 from fetch import sha256
 from hf_train import HERE, SAVE_MARGIN, checkpoint, read, run, upload
-from protocol import DEFAULT_PADDED_TOKENS as BATCH
+from protocol import DEFAULT_PADDED_TOKENS as BATCH, speedrun_settings
 
 VALID = 5_000
+RECIPE = speedrun_settings("100m", "mixed")
 
 
 def train(repo, pack, folder, count, deadline):
@@ -22,7 +23,7 @@ def train(repo, pack, folder, count, deadline):
         raise RuntimeError("Checkpoint upload reserve reached. Use --resume")
     cmd = [
         sys.executable, "-u", str(HERE / "train.py"), str(pack), str(folder),
-        "--losses", str(count), "--model-size", "100m", "--compile",
+        "--losses", str(count), "--model-size", "100m", "--backend", RECIPE["backend"],
         "--padded-tokens", str(BATCH), "--minutes", str(minutes),
         "--save-every", "250", "--log-every", "25",
     ]
@@ -57,6 +58,8 @@ def train(repo, pack, folder, count, deadline):
 def verify(folder, plan, count):
     import torch
 
+    from model import checkpoint_engram_width
+
     ck = torch.load(folder / "final.pt", map_location="cpu", mmap=True, weights_only=True)
     step, tokens, epoch, cursor, rows = ck["position"]
     curve = read(folder / "validation_curve.json")
@@ -65,6 +68,8 @@ def verify(folder, plan, count):
     if (
         (epoch, cursor, tokens, rows) != (0, step, plan["tokens"], plan["rows"])
         or sig != curve["signature"]
+        or any(sig.get(key) != value for key, value in RECIPE.items())
+        or checkpoint_engram_width(ck["model_state_dict"], sig) != RECIPE["engram_width"]
         or sig["losses"] != count
         or sig["batch"] != BATCH
         or sig["pack"] != plan["pack"]
@@ -96,7 +101,7 @@ def main(root=Path("/work")):
             or manifest["splits"]["valid"]["proteins"] != VALID):
         raise ValueError("Unexpected UniRef90 split sizes")
     plan = dict(
-        code=env["CODE_REV"], counts=counts, rows=rows, batch=BATCH,
+        code=env["CODE_REV"], counts=counts, rows=rows, batch=BATCH, recipe=RECIPE,
         tokens=manifest["splits"]["train"]["tokens"],
         pack=sha256(pack / "manifest.json"), geo=sha256(pack / "geometry/manifest.json"),
     )

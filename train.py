@@ -38,6 +38,7 @@ from protocol import (
     is_h200,
     model_batch,
     model_peak_lr,
+    speedrun_settings,
 )
 from validation import PERCENT, ValidationCurve
 
@@ -132,6 +133,10 @@ def main():
         action=argparse.BooleanOptionalAction,
         help="compile the training encoder with TorchInductor (production follows calibration)",
     )
+    parser.add_argument(
+        "--backend", choices=("native", "packed", "mixed"), default="native",
+        help="matched encoder execution: native, packed BF16, or packed with selective TE FP8",
+    )
     parser.add_argument("--tiny", action="store_true", help="integration fixture architecture")
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=50)
@@ -171,10 +176,10 @@ def main():
         if args.tokens is not None and args.tokens != target:
             parser.error("--losses uses the exact training split token count")
         args.tokens = target
-    settings = check_model_settings(manifest)
-    context = settings["max_length"]
-    size = args.model_size or settings["model_size"]
-    if selection.get("kind") in ("calibration", "production") and size != settings["model_size"]:
+    pack_settings = check_model_settings(manifest)
+    context = pack_settings["max_length"]
+    size = args.model_size or pack_settings["model_size"]
+    if selection.get("kind") in ("calibration", "production") and size != pack_settings["model_size"]:
         parser.error("model size is fixed by the cohort. Make a new calibration pack to change it")
     peak_lr = model_peak_lr(size)
     if args.sweep and (
@@ -197,6 +202,12 @@ def main():
     use_cuda = device.type == "cuda"
     world = int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
+    packed = args.backend != "native"
+    mixed = args.backend == "mixed"
+    if packed and (not args.losses or not use_cuda or args.tiny or world != 1):
+        parser.error("packed and mixed require a full-size, single-GPU --losses run")
+    if mixed and args.compile:
+        parser.error("mixed uses Transformer Engine instead of --compile")
     if world > 1:
         if use_cuda:
             device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
@@ -220,7 +231,7 @@ def main():
         if args.padded_tokens is None:
             args.padded_tokens = model_batch(size)
         if args.compile is None:
-            args.compile = "H100" in gpu.upper() or is_h200(gpu)
+            args.compile = not mixed and ("H100" in gpu.upper() or is_h200(gpu))
     if args.arm in OPTIONAL and (data.loss_version < 5 or args.calibration):
         parser.error("optional arms require a UniRef30 pack with loss version 5 or later")
     profiles = data.loss_version == PROFILE_VERSION
@@ -256,7 +267,7 @@ def main():
         args.padded_tokens = default_budget(gpu, world, args.calibration, size)
     if args.compile is None:
         args.compile = is_h200(gpu)
-    mode = compile_mode(gpu, args.compile)
+    mode = "Transformer Engine" if mixed else compile_mode(gpu, args.compile)
     if rank == 0:
         print(
             f"GPU={gpu} size={size} context={context} peak_lr={peak_lr} "
@@ -267,13 +278,26 @@ def main():
     missing = set(angles).difference(data.foldcomp_info.get("groups", ()))
     if missing:
         parser.error(f"pack lacks {sorted(missing)}. Prepare a pack using foldcomp_pack.py")
-    model = ProteinTransformer(
+    settings = speedrun_settings(size, args.backend) if args.losses else {}
+    model_type = ProteinTransformer
+    if packed:
+        from packed import Fused, Packed, prefetch
+        model_type = Fused if mixed else Packed
+    model = model_type(
         preset, cs219=data.loss_version >= 4, profiles=profiles,
-        foldcomp_heads=angles,
+        foldcomp_heads=angles, engram_width=settings.get("engram_width", 0),
         bond_mean=data.foldcomp_info.get("bond_mean"),
         bond_std=data.foldcomp_info.get("bond_std"),
     ).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=peak_lr, weight_decay=0.01, fused=use_cuda)
+    if mixed:
+        model.setup()
+    if args.losses:
+        from muon import Hybrid
+        optimizer = Hybrid(model, peak_lr, settings["muon_peak"])
+        if rank == 0:
+            print("Speedrun", settings, "parameters", sum(p.numel() for p in model.parameters()), flush=True)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=peak_lr, weight_decay=0.01, fused=use_cuda)
     signature = dict(
         arm=args.arm,
         loss_version=data.loss_version,
@@ -287,7 +311,7 @@ def main():
         geo=sha256(args.geometry / "manifest.json") if args.geometry else None,
     )
     if args.losses is not None:
-        signature.update(losses=args.losses, mlm_weight=args.mlm_weight)
+        signature.update(losses=args.losses, mlm_weight=args.mlm_weight, **settings)
     if size != DEFAULT_MODEL_SIZE:
         signature["peak_lr"] = peak_lr
     if angles:
@@ -336,6 +360,8 @@ def main():
             distributed.module.loss_version = signature["loss_version"]
         model.load_state_dict(ck["model_state_dict"])
         optimizer.load_state_dict(ck["optimizer"])
+        if mixed:
+            model.restore_precision(ck["precision_state"])
         state = ck["rank_rng"][rank] if world > 1 else dict(cpu=ck["rng"], cuda=ck["cuda_rng"])
         torch.set_rng_state(state["cpu"])
         if use_cuda:
@@ -372,6 +398,7 @@ def main():
             dict(
                 **base,
                 optimizer=optimizer.state_dict(),
+                **({"precision_state": model.precision_state()} if mixed else {}),
                 rank_rng=ranks,
                 rng=torch.get_rng_state(),
                 cuda_rng=torch.cuda.get_rng_state(device) if use_cuda else None,
@@ -406,24 +433,29 @@ def main():
     mark, previous_tokens = time.monotonic(), tokens
     stress = stress_rows(data, args.padded_tokens) if args.sweep else None
     stress_tokens = 0
+    options = dict(
+        want_ss=args.arm in TOKEN_HEADS,
+        want_xyz=args.arm in GEOMETRY,
+        want_cs219=args.arm in ("joint", "tokens") and data.loss_version >= 4,
+        want_profiles=profiles and args.arm == "joint",
+        want_foldcomp=angles,
+    )
     while tokens < args.tokens:
         batches = data.batches(args.seed, epoch, args.padded_tokens)
         if args.sweep and epoch == 0:
-            # Test a full step and another with AdamW state already allocated.
+            # Test a full step and another with optimizer state already allocated.
             # These steps fall inside the discarded warmup, never in production.
             batches = itertools.chain((stress, stress), batches)
-        for index, rows in enumerate(batches):
-            if index < cursor:
-                continue
-            batch = data.get(
-                rows,
-                args.arm in TOKEN_HEADS,
-                args.arm in GEOMETRY,
-                device,
-                want_cs219=args.arm in ("joint", "tokens") and data.loss_version >= 4,
-                want_profiles=profiles and args.arm == "joint",
-                want_foldcomp=angles,
-            )
+        remaining = itertools.islice(batches, cursor, None)
+        if packed:
+            stream = prefetch(data, remaining, device, options)
+        else:
+            stream = ((rows, data.get(rows, device=device, **options), None) for rows in remaining)
+        for index, (rows, batch, layout) in enumerate(stream, start=cursor):
+            if packed:
+                model.layout = layout
+            if mixed:
+                model.progress = tokens / args.tokens
             n = int(data.length[rows].sum())
             if args.sweep and step < 2:
                 stress_tokens += n
@@ -434,7 +466,8 @@ def main():
                 if progress < 0.03
                 else 0.1 + 0.9 * (1 + math.cos(math.pi * (progress - 0.03) / 0.97)) / 2
             )
-            optimizer.param_groups[0]["lr"] = peak_lr * ratio
+            for group in optimizer.param_groups:
+                group["lr"] = group.get("lr_scale", 1) * peak_lr * ratio
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
                 loss, parts = (
@@ -457,7 +490,9 @@ def main():
                     "first update has no geometry labels; increase coverage or batch size"
                 )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=not packed)
+            if packed:
+                torch._assert_async(torch.isfinite(norm) & torch.isfinite(loss), "nonfinite loss/gradient")
             optimizer.step()
             step, tokens, proteins, cursor = (
                 step + 1,
@@ -524,7 +559,7 @@ def main():
                         elapsed_seconds=time.monotonic() - started,
                     )
                     if args.losses is not None:
-                        report.update(losses=args.losses, mlm_weight=args.mlm_weight)
+                        report.update(losses=args.losses, mlm_weight=args.mlm_weight, **settings)
                     if angles:
                         report["foldcomp_heads"] = list(angles)
                     if args.sweep:

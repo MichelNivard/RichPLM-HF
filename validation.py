@@ -18,6 +18,7 @@ SEED = 91
 def training_stream(signature):
     """Fields shared by matched arms, preserving the original default report format."""
     fields = (
+        "engram", "engram_width", "dropout", "optimizer", "muon_peak", "backend",
         "pack", "geo", "seed", "batch", "tokens", "compile", "compile_mode", "length_group", "peak_lr",
     )
     stream = {k: signature[k] for k in fields if k in signature}
