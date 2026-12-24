@@ -88,7 +88,7 @@ def peak_memory(device, world):
 def default_budget(gpu, world, calibration, size=DEFAULT_MODEL_SIZE):
     """The CLI accepts a global budget. Sweep rows already include the GPU count."""
     if size != DEFAULT_MODEL_SIZE:
-        return model_batch(size)
+        return model_batch(size, legacy=True)
     if is_h200(gpu):
         return H200_PADDED_TOKENS if calibration else H200_PADDED_TOKENS * world
     if calibration:
@@ -181,7 +181,7 @@ def main():
     size = args.model_size or pack_settings["model_size"]
     if selection.get("kind") in ("calibration", "production") and size != pack_settings["model_size"]:
         parser.error("model size is fixed by the cohort. Make a new calibration pack to change it")
-    peak_lr = model_peak_lr(size)
+    peak_lr = model_peak_lr(size, legacy=args.losses is None)
     if args.sweep and (
         not args.calibration
         or (args.padded_tokens is not None and args.padded_tokens < context)

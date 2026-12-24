@@ -58,32 +58,39 @@ class ModelSpec(NamedTuple):
     padded_tokens: int
     peak_lr: float = 3e-4
     engram_width: int = 64
+    muon_peak: float = 0.012
 
 
 # Keep the size registry usable on prep nodes without importing PyTorch.
 MODEL_SPECS = {
     "100m": ModelSpec(16, 768, DEFAULT_PADDED_TOKENS),
     "200m": ModelSpec(16, 1024, 49_152),
-    "400m": ModelSpec(32, 1024, 30_720),
-    "600m": ModelSpec(32, 1280, 24_576, engram_width=128),
-    "1b": ModelSpec(36, 1536, 15_360, 1e-4, engram_width=128),
+    "400m": ModelSpec(32, 1024, 46_080),
+    "600m": ModelSpec(32, 1280, 36_864, peak_lr=2.4e-4, engram_width=128),
+    "1b": ModelSpec(36, 1536, 23_040, peak_lr=8e-5, engram_width=128, muon_peak=0.004),
 }
+
+# The original --arm workflow has its own frozen packs and AdamW-only schedules.
+LEGACY_BATCH = {"400m": 30_720, "600m": 24_576, "1b": 15_360}
+LEGACY_LR = {"600m": 3e-4, "1b": 1e-4}
 
 
 def speedrun_settings(size, backend):
     """Common to all matched loss counts, calibration and resume."""
     spec = MODEL_SPECS[size]
     return dict(engram=True, engram_width=spec.engram_width, dropout=0.0,
-                optimizer="muon-grouped-adamw-v1", muon_peak=round(40 * spec.peak_lr, 8),
+                optimizer="muon-grouped-adamw-v1", muon_peak=spec.muon_peak,
                 backend=backend)
 
 
-def model_batch(size):
-    return MODEL_SPECS[size].padded_tokens
+def model_batch(size, *, legacy=False):
+    default = MODEL_SPECS[size].padded_tokens
+    return LEGACY_BATCH.get(size, default) if legacy else default
 
 
-def model_peak_lr(size):
-    return MODEL_SPECS[size].peak_lr
+def model_peak_lr(size, *, legacy=False):
+    default = MODEL_SPECS[size].peak_lr
+    return LEGACY_LR.get(size, default) if legacy else default
 
 
 def context_buckets(context):
@@ -109,7 +116,7 @@ def model_settings(manifest):
     """Missing fields describe a historical 100m, 512-position run."""
     size = pack_model_size(manifest)
     context = pack_context(manifest)
-    lr = model_peak_lr(size)
+    lr = model_peak_lr(size, legacy=manifest.get("selection", {}).get("kind") != "uniref90")
     if manifest.get("peak_lr", lr) != lr:
         raise ValueError("peak learning rate does not match model size")
     return dict(model_size=size, max_length=context, peak_lr=lr)

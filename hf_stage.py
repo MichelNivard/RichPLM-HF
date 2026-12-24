@@ -5,6 +5,7 @@ import hashlib
 import tempfile
 import tarfile
 from huggingface_hub import HfApi, get_token
+from protocol import DEFAULT_MODEL_SIZE, RUN_CONTEXT
 
 PRICES = {"cpu-xl": 16667, "rtx-pro-6000": 45833, "a100-large": 41667, "l40sx1": 30000, "h200": 83333}
 SOURCE = Path(__file__).resolve().parent
@@ -96,6 +97,7 @@ def submit(
     profiles=False,
     rows=None,
     counts=None,
+    size=DEFAULT_MODEL_SIZE,
 ):
     api = HfApi()
     ns = repo.split("/")[0]
@@ -129,7 +131,9 @@ def submit(
     if phase == "u90":
         if flavor != "h200" or not rows or not counts:
             raise ValueError("Expected H200, a training count and loss selection")
-        env.update(TRAIN_ROWS=str(rows), LOSS_COUNTS=" ".join(map(str, counts)),
+        if size not in RUN_CONTEXT:
+            raise ValueError("Unsupported UniRef90 size")
+        env.update(MODEL_SIZE=size, TRAIN_ROWS=str(rows), LOSS_COUNTS=" ".join(map(str, counts)),
                    RESUME_REV=resume_rev or "")
     elif gpu:
         if profiles:

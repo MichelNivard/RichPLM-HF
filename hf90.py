@@ -11,20 +11,20 @@ import time
 
 from fetch import sha256
 from hf_train import HERE, SAVE_MARGIN, checkpoint, read, run, upload
-from protocol import DEFAULT_PADDED_TOKENS as BATCH, speedrun_settings
+from protocol import DEFAULT_MODEL_SIZE, RUN_CONTEXT, model_batch, model_peak_lr, speedrun_settings
 
 VALID = 5_000
-RECIPE = speedrun_settings("100m", "mixed")
+BACKEND = "mixed"
 
 
-def train(repo, pack, folder, count, deadline):
+def train(repo, pack, folder, count, deadline, size=DEFAULT_MODEL_SIZE):
     minutes = (deadline - time.time() - SAVE_MARGIN) / 60
     if minutes <= 0:
         raise RuntimeError("Checkpoint upload reserve reached. Use --resume")
     cmd = [
         sys.executable, "-u", str(HERE / "train.py"), str(pack), str(folder),
-        "--losses", str(count), "--model-size", "100m", "--backend", RECIPE["backend"],
-        "--padded-tokens", str(BATCH), "--minutes", str(minutes),
+        "--losses", str(count), "--model-size", size, "--backend", BACKEND,
+        "--padded-tokens", str(model_batch(size)), "--minutes", str(minutes),
         "--save-every", "250", "--log-every", "25",
     ]
     print("TRAIN", count, "losses", round(minutes, 1), "min until reserve", flush=True)
@@ -58,20 +58,24 @@ def train(repo, pack, folder, count, deadline):
 def verify(folder, plan, count):
     import torch
 
-    from model import checkpoint_engram_width
+    from model import Preset, checkpoint_engram_width
 
     ck = torch.load(folder / "final.pt", map_location="cpu", mmap=True, weights_only=True)
     step, tokens, epoch, cursor, rows = ck["position"]
     curve = read(folder / "validation_curve.json")
     point = curve["points"][-1]
     sig = ck["signature"]
+    recipe = plan["recipe"]
+    preset = Preset.for_size(plan["size"], plan["context"]).to_dict()
     if (
         (epoch, cursor, tokens, rows) != (0, step, plan["tokens"], plan["rows"])
         or sig != curve["signature"]
-        or any(sig.get(key) != value for key, value in RECIPE.items())
-        or checkpoint_engram_width(ck["model_state_dict"], sig) != RECIPE["engram_width"]
+        or ck["architecture"] != preset or sig["preset"] != preset
+        or (plan["size"] != DEFAULT_MODEL_SIZE and sig.get("peak_lr") != plan["peak_lr"])
+        or any(sig.get(key) != value for key, value in recipe.items())
+        or checkpoint_engram_width(ck["model_state_dict"], sig) != recipe["engram_width"]
         or sig["losses"] != count
-        or sig["batch"] != BATCH
+        or sig["batch"] != plan["batch"]
         or sig["pack"] != plan["pack"]
         or sig["geo"] != plan["geo"]
         or (point["step"], point["tokens"], point["proteins"]) != (step, tokens, rows)
@@ -90,18 +94,21 @@ def main(root=Path("/work")):
         raise ValueError("A private output repository is required")
     counts = [int(x) for x in env["LOSS_COUNTS"].split()]
     rows = int(env["TRAIN_ROWS"])
+    size = env.get("MODEL_SIZE", DEFAULT_MODEL_SIZE)
+    context = RUN_CONTEXT[size]
     pack, runs = root / "pack", root / "runs"
     runs.mkdir(exist_ok=True)
     if env.get("RESUME_REV"):
         snapshot_download(repo_id=repo, revision=env["RESUME_REV"], local_dir=root,
                           allow_patterns="runs/*", max_workers=4)
-    run("uniref90.py", pack, "--limit", rows + VALID, "--valid", VALID, "--context", 512)
+    run("uniref90.py", pack, "--limit", rows + VALID, "--valid", VALID, "--context", context)
     manifest = read(pack / "manifest.json")
-    if (manifest["splits"]["train"]["proteins"] != rows
+    if (manifest["max_length"] != context or manifest["splits"]["train"]["proteins"] != rows
             or manifest["splits"]["valid"]["proteins"] != VALID):
         raise ValueError("Unexpected UniRef90 split sizes")
     plan = dict(
-        code=env["CODE_REV"], counts=counts, rows=rows, batch=BATCH, recipe=RECIPE,
+        code=env["CODE_REV"], counts=counts, rows=rows, size=size, context=context,
+        batch=model_batch(size), peak_lr=model_peak_lr(size), recipe=speedrun_settings(size, BACKEND),
         tokens=manifest["splits"]["train"]["tokens"],
         pack=sha256(pack / "manifest.json"), geo=sha256(pack / "geometry/manifest.json"),
     )
@@ -121,7 +128,7 @@ def main(root=Path("/work")):
     for count in counts:
         folder = runs / str(count)
         if not (folder / "final.pt").is_file():
-            train(repo, pack, folder, count, deadline)
+            train(repo, pack, folder, count, deadline, size)
         results[count] = verify(folder, plan, count)
     if len({(r["steps"], r["mask_hash"]) for r in results.values()}) != 1:
         raise ValueError("Validation panels or training steps differ between arms")

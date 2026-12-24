@@ -10,7 +10,7 @@ from huggingface_hub import HfApi
 from hf_stage import PRICES, check_price, stage, submit
 from hf_prepare import HOLDOUT
 from fetch import sha256
-from protocol import LOSS_COUNTS
+from protocol import DEFAULT_MODEL_SIZE, LOSS_COUNTS, RUN_CONTEXT, model_batch, model_peak_lr, speedrun_settings
 
 # Microdollars per minute. Abort if the live per-minute price exceeds this figure.
 GPU_TYPES = ("rtx-pro-6000", "a100-large", "l40sx1", "h200")
@@ -67,6 +67,7 @@ def ledger(api, repo):
 def launch90(p, a, api, jobs, spent):
     """Run all selected arms on the same local pack in a single H200 job."""
     counts = a.losses or list(LOSS_COUNTS)
+    size = a.size or DEFAULT_MODEL_SIZE
     rows = a.proteins if a.proteins is not None else 100_000
     if len(set(counts)) != len(counts):
         p.error("Choose distinct loss counts")
@@ -91,13 +92,14 @@ def launch90(p, a, api, jobs, spent):
         if not rev or not digest or any(
             j.flavor != "h200"
             or j.environment.get("PHASE") != "u90"
+            or j.environment.get("MODEL_SIZE", DEFAULT_MODEL_SIZE) != size
             or j.environment.get("TRAIN_ROWS") != str(rows)
             or j.environment.get("LOSS_COUNTS") != " ".join(map(str, counts))
             or j.environment.get("CODE_REV") != rev
             or j.environment.get("CODE_SHA") != digest
             for j in jobs
         ):
-            p.error("Use the original UniRef90 experiment, protein count and loss selection")
+            p.error("Use the original UniRef90 experiment, size, protein count and loss selection")
         info = api.model_info(a.repo)
         if not info.private or any(f.rfilename == "runs/summary.json" for f in info.siblings):
             p.error("Resume requires an incomplete, private experiment")
@@ -106,7 +108,9 @@ def launch90(p, a, api, jobs, spent):
         p.error("Choose a fresh output repository or use --resume")
     cost = price * (minutes + 2)
     print(
-        f"UniRef90 H200, {rows:,} train + 5,000 validation, losses {counts}, "
+        f"UniRef90 H200, {size}, context {RUN_CONTEXT[size]}, batch {model_batch(size):,}, "
+        f"AdamW {model_peak_lr(size):g}, Muon {speedrun_settings(size, 'mixed')['muon_peak']:g}, "
+        f"{rows:,} train + 5,000 validation, losses {counts}, "
         f"timeout {minutes} min, cumulative upper bound ${(spent + cost) / 1e6:.4f}",
         flush=True,
     )
@@ -120,7 +124,7 @@ def launch90(p, a, api, jobs, spent):
         rev, digest = stage(a.repo, "u90")
     submit(
         a.repo, "u90", rev, digest, minutes, resume_rev=resume,
-        gpu_flavor="h200", rows=rows, counts=counts,
+        gpu_flavor="h200", rows=rows, counts=counts, size=size,
     )
 
 
@@ -130,6 +134,7 @@ def main():
                    help="gpu runs UniRef90. cpu prepares the legacy UniRef30 experiment")
     p.add_argument("--legacy", action="store_true", help="Use the screened UniRef30 GPU path")
     p.add_argument("--proteins", type=int, help="UniRef90 training proteins per arm (default 100,000)")
+    p.add_argument("--size", choices=RUN_CONTEXT, help="UniRef90 backbone preset (default 100m)")
     p.add_argument("--losses", choices=LOSS_COUNTS, type=int, nargs="+", help="default 1 5 8")
     p.add_argument(
         "--repo", required=True, help="Your own private Hub model for this experiment"
@@ -160,8 +165,8 @@ def main():
     u90 = a.action == "gpu" and not a.legacy
     if a.max_usd is None:
         a.max_usd = Decimal("5" if u90 else "24")
-    if not u90 and (a.proteins is not None or a.losses is not None):
-        p.error("--proteins and --losses are for UniRef90 GPU runs")
+    if not u90 and (a.proteins is not None or a.losses is not None or a.size is not None):
+        p.error("--size, --proteins and --losses are for UniRef90 GPU runs")
     if a.profiles and a.action != "cpu":
         p.error("Use --profiles during CPU preparation. GPU runs follow the frozen pack.")
     api = HfApi()

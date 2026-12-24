@@ -12,13 +12,54 @@ import torch
 
 from evaluate import heldout_probes
 from batches import Corpus
-from protocol import LOSS_COUNTS, FOLDCOMP_WIDTHS
+from protocol import LOSS_COUNTS, FOLDCOMP_WIDTHS, RUN_CONTEXT, model_batch, model_peak_lr, speedrun_settings
 from test_uniref90 import fixture
 import train
 from uniref90 import build
 
 
 class RecipesTest(unittest.TestCase):
+    def test_calibrated_defaults(self):
+        for size, batch, adam, muon in (
+            ("100m", 98_304, 3e-4, 0.012),
+            ("200m", 49_152, 3e-4, 0.012),
+            ("400m", 46_080, 3e-4, 0.012),
+            ("600m", 36_864, 2.4e-4, 0.012),
+            ("1b", 23_040, 8e-5, 0.004),
+        ):
+            with self.subTest(size=size):
+                self.assertEqual(model_batch(size), batch)
+                self.assertEqual(model_peak_lr(size), adam)
+                for backend in ("native", "packed", "mixed"):
+                    self.assertEqual(speedrun_settings(size, backend)["muon_peak"], muon)
+
+    def test_eight_loss_trainer_uses_new_batches_and_independent_peaks(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        fixture(root / "1.parquet", [41, 52, 33, 37, 46, 60])
+        for size, batch, adam, muon in (
+            ("400m", 46_080, 3e-4, 0.012),
+            ("600m", 36_864, 2.4e-4, 0.012),
+            ("1b", 23_040, 8e-5, 0.004),
+        ):
+            context = RUN_CONTEXT[size]
+            pack = root / f"pack-{context}"
+            if not pack.exists():
+                build(pack, source=root, valid=2, context=context)
+            folder = root / size
+            with self.subTest(size=size), patch.object(sys, "argv", [
+                "train.py", str(pack), str(folder), "--losses", "8", "--model-size", size,
+                "--tiny", "--device", "cpu", "--log-every", "1",
+            ]):
+                train.main()
+                state = torch.load(folder / "latest.pt", map_location="cpu", weights_only=True)
+                sig = state["signature"]
+                self.assertEqual((sig["batch"], sig["peak_lr"], sig["muon_peak"]), (batch, adam, muon))
+                self.assertEqual(state["optimizer"]["base_lr"], adam)
+                self.assertEqual(state["optimizer"]["peak"], muon)
+                for group in state["optimizer"]["adam"]["param_groups"]:
+                    self.assertAlmostEqual(group["lr"], 0.1 * adam * group["lr_scale"])
+
     def test_one_pass(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
