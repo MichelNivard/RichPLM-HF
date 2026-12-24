@@ -91,7 +91,7 @@ The source is [RichPLM UniRef90 2025_03](https://huggingface.co/datasets/MichelN
 
 ## Run locally or test without credits
 
-For a local run, install PyTorch 2.5–2.x with the correct accelerator support, PyArrow 16–26 and NumPy 2. Use Linux with `curl`. The following test works offline on CPU with synthetic Parquet fixtures. It covers an interrupted eight-loss run and checks the final weights against uninterrupted training.
+For a local run, install PyTorch 2.5–2.x with the correct accelerator support, PyArrow 16–26 and a NumPy version compatible with that PyTorch build. The NVIDIA 25.06 Jobs worker pins NumPy 1.26.4 and PyArrow 19.0.1. Keep the local submission environment separate from the worker image. Use Linux with `curl`. The following test works offline on CPU with synthetic Parquet fixtures. It covers an interrupted eight-loss run and checks the final weights against uninterrupted training.
 
 ```bash
 OMP_NUM_THREADS=1 python -m unittest test_engram test_recipes test_uniref90 test_hf90

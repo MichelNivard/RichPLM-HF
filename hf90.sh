@@ -5,5 +5,7 @@ if ! command -v curl >/dev/null; then
     apt-get update -qq
     apt-get install -y --no-install-recommends curl
 fi
-python -m pip install -q --disable-pip-version-check 'numpy==2.2.6' 'pyarrow==20.0.0'
+# The PyTorch in NVIDIA 25.06 was built against the NumPy 1.x ABI.
+python -m pip install -q --disable-pip-version-check 'numpy==1.26.4' 'pyarrow==19.0.1'
+python -c 'import numpy, torch; torch.from_numpy(numpy.zeros(1))'
 exec python -u hf90.py
